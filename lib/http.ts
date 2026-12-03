@@ -33,7 +33,11 @@ export function checkOrigin(req: NextRequest) {
   try {
     const o = new URL(origin).host;
     // Behind a proxy (Fly, Codespaces) the Host header may be internal; APP_URL is the public address.
-    if (o !== host && o !== new URL(env.appUrl).host) throw new HttpError(403, "Cross-site request blocked");
+    // Codespaces port forwarding also rewrites Origin to the internal host (https://localhost:3000),
+    // so accept an Origin that matches the raw Host the server received. A third-party page cannot
+    // make a browser send that Origin, so this does not weaken the check.
+    const rawHost = req.headers.get("host");
+    if (o !== host && o !== rawHost && o !== new URL(env.appUrl).host) throw new HttpError(403, "Cross-site request blocked");
   } catch (e) {
     if (e instanceof HttpError) throw e;
     throw new HttpError(403, "Cross-site request blocked");
