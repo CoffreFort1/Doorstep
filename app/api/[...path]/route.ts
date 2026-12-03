@@ -1,0 +1,222 @@
+// Every API endpoint, in one table. Each handler is marked:
+//   pub    - anyone (sign-in steps, health)
+//   any    - any signed-in person (broker, client or helper)
+//   broker - the broker only (and, in production, only with two-step sign-in on)
+// Services run as the signed-in person, so Postgres row-level security
+// applies to every query.
+import { NextResponse, type NextRequest } from "next/server";
+import { cookies } from "next/headers";
+import * as auth from "@/lib/auth";
+import { currentUser, clientIp, sessionCookie, checkOrigin, errorResponse } from "@/lib/http";
+import { badRequest, forbidden, HttpError } from "@/lib/errors";
+import { env } from "@/lib/env";
+import { playgroundMailbox } from "@/lib/adapters/email";
+import { withUser } from "@/lib/db";
+import type { SessionUser } from "@/lib/auth";
+import * as deals from "@/lib/services/deals";
+import * as people from "@/lib/services/people";
+import * as docs from "@/lib/services/documents";
+import * as checklist from "@/lib/services/checklist";
+import * as talk from "@/lib/services/conversation";
+import * as door from "@/lib/services/door";
+import * as askSvc from "@/lib/services/ask";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+type Params = Record<string, string>;
+interface Call { req: NextRequest; p: Params; user: SessionUser; ctx: { userId: string; ip: string | null }; body: () => Promise<any> }
+type Handler = (c: Call) => Promise<unknown>;
+type PublicHandler = (c: Omit<Call, "user" | "ctx">) => Promise<unknown>;
+type Access = "pub" | "any" | "broker" | "broker-setup";
+interface Route { method: string; pattern: string; access: Access; handler: Handler | PublicHandler }
+const routes: Route[] = [];
+const pub = (m: string, p: string, h: PublicHandler) => routes.push({ method: m, pattern: p, access: "pub", handler: h });
+const any = (m: string, p: string, h: Handler) => routes.push({ method: m, pattern: p, access: "any", handler: h });
+const broker = (m: string, p: string, h: Handler) => routes.push({ method: m, pattern: p, access: "broker", handler: h });
+// Broker routes that stay open before two-step sign-in is set up (so it can be set up).
+const brokerSetup = (m: string, p: string, h: Handler) => routes.push({ method: m, pattern: p, access: "broker-setup", handler: h });
+
+const ua = (req: NextRequest) => req.headers.get("user-agent");
+const sessionToken = async () => (await cookies()).get(auth.SESSION_COOKIE)?.value;
+
+// --- Health and playground ------------------------------------------------------
+pub("GET", "health", async () => ({ ok: true }));
+pub("GET", "playground", async () => {
+  if (!env.playground) return { enabled: false, accounts: [] };
+  const { withAdmin } = await import("@/lib/db");
+  const brokerRow = await withAdmin(async (db) => (await db.query("select email from users where role = 'broker'")).rows[0]);
+  return { enabled: true, brokerEmail: brokerRow?.email ?? null, password: "demo-password-1" };
+});
+pub("GET", "playground/mailbox", async () => {
+  if (!env.playground) throw new HttpError(404, "Not found");
+  return playgroundMailbox();
+});
+
+// --- First-run setup and broker sign-in -------------------------------------------
+pub("GET", "setup", async () => ({ needsSetup: !(await auth.brokerExists()) }));
+pub("POST", "setup", async ({ req, body }) => {
+  const b = await body();
+  if (env.isProd && !env.setupKey) throw new HttpError(403, "Set SETUP_KEY on the server before creating the broker account");
+  if (env.setupKey) {
+    const a = Buffer.from(String(b.setupKey ?? "")), k = Buffer.from(env.setupKey);
+    if (a.length !== k.length || !(await import("node:crypto")).timingSafeEqual(a, k)) throw new HttpError(403, "That setup key isn't right. Use the link with ?key= from your setup guide.");
+  }
+  await auth.createBroker(b);
+  const { token } = await auth.login(b.email, b.password, clientIp(req), ua(req));
+  return sessionCookie(NextResponse.json({ ok: true }), token, "broker");
+});
+pub("POST", "auth/login", async ({ req, body }) => {
+  const b = await body();
+  const { token, mfaRequired } = await auth.login(b.email ?? "", b.password ?? "", clientIp(req), ua(req));
+  return sessionCookie(NextResponse.json({ ok: true, mfaRequired }), token, "broker");
+});
+pub("POST", "auth/mfa", async ({ body }) => {
+  const token = await sessionToken();
+  if (!token) throw new HttpError(401, "Please sign in");
+  await auth.verifyMfa(token, (await body()).code ?? "");
+  return { ok: true };
+});
+pub("POST", "auth/logout", async () => {
+  const token = await sessionToken();
+  if (token) await auth.logout(token);
+  return sessionCookie(NextResponse.json({ ok: true }), null);
+});
+pub("POST", "auth/magic-link", async ({ body }) => { await auth.requestMagicLink((await body()).email ?? ""); return { ok: true }; });
+pub("GET", "auth/magic/:token", async ({ req, p }) => {
+  try {
+    const { token, mfaRequired } = await auth.consumeMagicLink(p.token, clientIp(req), ua(req));
+    return sessionCookie(NextResponse.redirect(new URL(mfaRequired ? "/login?step=mfa" : "/broker", req.url)), token, "broker");
+  } catch {
+    return NextResponse.redirect(new URL("/login?error=link", req.url));
+  }
+});
+pub("POST", "auth/reset-request", async ({ body }) => { await auth.requestPasswordReset((await body()).email ?? ""); return { ok: true }; });
+pub("POST", "auth/reset", async ({ body }) => { const b = await body(); await auth.resetPassword(b.token, b.password); return { ok: true }; });
+
+// --- Client and helper "front door" -----------------------------------------------
+pub("GET", "door/:token", async ({ p }) => {
+  const info = await auth.doorInfo(p.token);
+  const me = await auth.getSessionUser(await sessionToken());
+  const { userId, ...rest } = info;
+  return { ...rest, signedIn: me?.id === userId && me.kind === "door" };
+});
+pub("POST", "door/:token/code", async ({ p }) => auth.sendDoorCode(p.token));
+pub("POST", "door/:token/verify", async ({ req, p, body }) => {
+  const { token, dealId } = await auth.verifyDoorCode(p.token, (await body()).code ?? "", clientIp(req), ua(req));
+  return sessionCookie(NextResponse.json({ ok: true, dealId }), token, "door");
+});
+
+// --- Anyone signed in -----------------------------------------------------------------
+any("GET", "me", async ({ user }) => {
+  const extra = await withUser(user.id, async (db) => (await db.query("select phone, firm from users where id = $1", [user.id])).rows[0]);
+  return { id: user.id, email: user.email, name: user.name, role: user.role, totpEnabled: user.totpEnabled, mfaRequired: env.requireBrokerMfa, ...extra };
+});
+any("POST", "auth/logout-all", async ({ user }) => { await auth.logoutAll(user.id); return sessionCookie(NextResponse.json({ ok: true }), null); });
+any("GET", "doors", ({ ctx }) => door.myDoors(ctx));
+any("GET", "doors/:dealId", ({ ctx, p }) => door.getDoor(ctx, p.dealId));
+any("POST", "deals/:dealId/ask", async ({ ctx, p, body }) => askSvc.ask(ctx, p.dealId, (await body()).question));
+any("GET", "deals/:dealId/messages", ({ ctx, p, req }) => talk.listMessages(ctx, p.dealId, req.nextUrl.searchParams.get("after") ?? undefined));
+any("POST", "deals/:dealId/messages", async ({ ctx, p, body }) => talk.sendMessage(ctx, p.dealId, (await body()).text));
+any("POST", "deals/:dealId/docs", async ({ ctx, p, req }) => {
+  const form = await req.formData();
+  const file = form.get("file");
+  if (!(file instanceof File)) throw badRequest("Choose a file or take a photo");
+  const s = (k: string) => (form.get(k) as string) || undefined;
+  return docs.uploadDocument(ctx, p.dealId, {
+    fileName: file.name, data: Buffer.from(await file.arrayBuffer()),
+    section: s("section"), note: s("note"), title: s("title"), replacesId: s("replaces") ?? null, itemId: s("itemId") ?? null,
+  });
+});
+any("POST", "deals/:dealId/people", async ({ ctx, p, body }) => people.addPerson(ctx, p.dealId, await body()));
+any("POST", "people/:id/resend", ({ ctx, p }) => people.resendLink(ctx, p.id));
+any("POST", "people/:id/link", ({ ctx, p }) => people.copyLink(ctx, p.id));
+any("DELETE", "people/:id", async ({ ctx, p }) => { await people.removePerson(ctx, p.id); return { ok: true }; });
+any("PATCH", "people/:id", async ({ ctx, p, body }) => { await people.setCanAct(ctx, p.id, !!(await body()).canAct); return { ok: true }; });
+any("POST", "items/:id/done", async ({ ctx, p, body }) => { await checklist.setDone(ctx, p.id, (await body()).done !== false); return { ok: true }; });
+any("POST", "docs/:id/link", async ({ ctx, p, body }) => docs.openLink(ctx, p.id, !!(await body().catch(() => ({}))).inline));
+any("GET", "docs/:id/comments", ({ ctx, p }) => talk.listComments(ctx, p.id));
+any("POST", "docs/:id/comments", async ({ ctx, p, body }) => talk.addComment(ctx, p.id, await body()));
+any("GET", "file/:token", async ({ ctx, p }) => {
+  const f = await docs.serveLink(ctx, p.token);
+  const ext = { "application/pdf": ".pdf", "image/png": ".png", "image/jpeg": ".jpg" }[f.mime] ?? "";
+  const name = (f.name + (f.name.toLowerCase().endsWith(ext) ? "" : ext)).replace(/[^\w.\- ()]/g, "_");
+  const inlineOk = f.inline && /^(application\/pdf|image\/(png|jpeg))$/.test(f.mime);
+  return new NextResponse(new Uint8Array(f.bytes), { headers: {
+    "Content-Type": f.mime, "Content-Disposition": `${inlineOk ? "inline" : "attachment"}; filename="${name}"`,
+    "Cache-Control": "private, no-store", "Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff",
+  } });
+});
+
+// --- Broker only -------------------------------------------------------------------
+brokerSetup("POST", "auth/password", async ({ user, body }) => { const b = await body(); await auth.changePassword(user.id, b.current, b.next, user.sessionId); return { ok: true }; });
+brokerSetup("POST", "auth/totp/setup", async ({ user }) => auth.beginTotpSetup(user));
+brokerSetup("POST", "auth/totp/enable", async ({ user, body }) => { await auth.confirmTotpSetup(user.id, (await body()).code ?? ""); return { ok: true }; });
+brokerSetup("POST", "auth/totp/disable", async ({ user, body }) => { await auth.disableTotp(user.id, (await body()).code ?? ""); return { ok: true }; });
+brokerSetup("PATCH", "me", async ({ user, body }) => {
+  const b = await body();
+  if (b.name !== undefined && !String(b.name).trim()) throw badRequest("Enter your name");
+  await withUser(user.id, (db) => db.query("update users set name = coalesce($2, name), firm = coalesce($3, firm), phone = coalesce($4, phone) where id = $1",
+    [user.id, b.name?.trim() ?? null, b.firm?.trim() ?? null, b.phone?.trim() ?? null]));
+  return { ok: true };
+});
+broker("GET", "deals", ({ ctx }) => deals.listDeals(ctx));
+broker("POST", "deals", async ({ ctx, body }) => deals.createDeal(ctx, await body()));
+broker("GET", "templates", async () => Object.entries(deals.TEMPLATES).map(([id, t]) => ({ id, label: t.label, steps: t.items.length })));
+broker("GET", "deals/:dealId", ({ ctx, p }) => deals.getDealForBroker(ctx, p.dealId));
+broker("PATCH", "deals/:dealId", async ({ ctx, p, body }) => { await deals.updateDeal(ctx, p.dealId, await body()); return { ok: true }; });
+broker("GET", "deals/:dealId/activity.csv", async ({ ctx, p }) => new NextResponse(await deals.exportActivityCsv(ctx, p.dealId), {
+  headers: { "Content-Type": "text/csv; charset=utf-8", "Cache-Control": "no-store", "Content-Disposition": `attachment; filename="activity-${p.dealId}.csv"` } }));
+broker("POST", "deals/:dealId/items", async ({ ctx, p, body }) => checklist.addItem(ctx, p.dealId, await body()));
+broker("PATCH", "items/:id", async ({ ctx, p, body }) => { await checklist.updateItem(ctx, p.id, await body()); return { ok: true }; });
+broker("DELETE", "items/:id", async ({ ctx, p }) => { await checklist.deleteItem(ctx, p.id); return { ok: true }; });
+broker("PATCH", "docs/:id", async ({ ctx, p, body }) => { await docs.updateDocument(ctx, p.id, await body()); return { ok: true }; });
+broker("DELETE", "docs/:id", async ({ ctx, p }) => { await docs.deleteDocument(ctx, p.id); return { ok: true }; });
+broker("POST", "comments/:id/resolve", async ({ ctx, p, body }) => { await talk.resolveComment(ctx, p.id, (await body()).resolved !== false); return { ok: true }; });
+
+// --- Dispatcher -------------------------------------------------------------------------
+function match(pattern: string, path: string[]): Params | null {
+  const parts = pattern.split("/");
+  if (parts.length !== path.length) return null;
+  const params: Params = {};
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].startsWith(":")) params[parts[i].slice(1)] = decodeURIComponent(path[i]);
+    else if (parts[i] !== path[i]) return null;
+  }
+  return params;
+}
+
+async function dispatch(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
+  try {
+    const { path } = await params;
+    const candidates = routes.map((r) => ({ r, p: match(r.pattern, path) })).filter((x) => x.p);
+    if (!candidates.length) return NextResponse.json({ error: "Not found" }, { status: 404 });
+    const hit = candidates.find((x) => x.r.method === req.method);
+    if (!hit) return NextResponse.json({ error: "Method not allowed" }, { status: 405 });
+    checkOrigin(req);
+    const body = async () => {
+      const text = await req.text();
+      if (!text) return {};
+      try { return JSON.parse(text); } catch { throw badRequest("Invalid JSON"); }
+    };
+    let out: unknown;
+    if (hit.r.access === "pub") {
+      out = await (hit.r.handler as PublicHandler)({ req, p: hit.p!, body });
+    } else {
+      const user = await currentUser();
+      if (hit.r.access !== "any") {
+        if (user.role !== "broker" || user.kind !== "broker") throw forbidden("Only the broker can do this");
+        if (hit.r.access === "broker" && env.requireBrokerMfa && !user.totpEnabled) {
+          throw new HttpError(403, "Turn on two-step sign-in to continue", "mfa_setup_required");
+        }
+      }
+      out = await (hit.r.handler as Handler)({ req, p: hit.p!, user, ctx: { userId: user.id, ip: clientIp(req) }, body });
+    }
+    if (out instanceof Response) return out;
+    return NextResponse.json(out ?? { ok: true }, { headers: { "Cache-Control": "no-store" } });
+  } catch (e) {
+    return errorResponse(e);
+  }
+}
+
+export { dispatch as GET, dispatch as POST, dispatch as PATCH, dispatch as DELETE };

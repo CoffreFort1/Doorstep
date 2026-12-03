@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL_ADMIN: postgres://postgres@localhost:5432/doorstep
+      DATABASE_URL: postgres://doorstep_app:ci-password@localhost:5432/doorstep
+      DB_APP_PASSWORD: ci-password
+      APP_SECRET: ci-only-secret-0123456789abcdef0123456789abcdef0123456789abcdef
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install poppler (PDF text extraction)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Migrations apply cleanly
+        run: npm run db:migrate
+      - name: Permission, document and sign-in tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+
+  docker:
+    # Proves the image Fly.io deploys still builds (OCR, PDF and virus-scan tools included).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build deploy image
+        run: docker build -t doorstep:ci .
+      - name: Tools present in image
+        run: docker run --rm doorstep:ci sh -c "pdftotext -v 2>&1 | head -1 && tesseract --version | head -1 && clamscan --version && node --version"

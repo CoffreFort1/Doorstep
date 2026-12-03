@@ -1,0 +1,21 @@
+{
+  "name": "Doorstep playground",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "shutdownAction": "stopCompose",
+  "hostRequirements": { "cpus": 2, "memory": "4gb" },
+
+  // First start: install, create secrets, set up the database, load the demo deal, build.
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  // Every start: point links at this codespace's address and launch the app.
+  "postStartCommand": "bash .devcontainer/start.sh",
+
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": { "label": "Doorstep", "onAutoForward": "openBrowser" }
+  },
+  "customizations": {
+    "codespaces": { "openFiles": ["docs/playground.md"] }
+  }
+}
