@@ -30,18 +30,18 @@ export interface SessionUser {
 const normEmail = (e: string) => e.trim().toLowerCase();
 const validEmail = (e: string) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
 
-function validatePassword(pw: string) {
+export function validatePassword(pw: string) {
   if (typeof pw !== "string" || pw.length < 10) throw badRequest("Password must be at least 10 characters");
   if (pw.length > 200) throw badRequest("Password is too long");
 }
 
 // --- Brute-force protection (per process; use Redis when running several web machines)
 const attempts = new Map<string, { n: number; until: number }>();
-function checkRate(key: string, max = 8) {
+export function checkRate(key: string, max = 8) {
   const a = attempts.get(key);
   if (a && a.n >= max && a.until > Date.now()) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
 }
-function countRate(key: string) {
+export function countRate(key: string) {
   const a = attempts.get(key);
   attempts.set(key, { n: a && a.until > Date.now() ? a.n + 1 : 1, until: Date.now() + 15 * 60_000 });
 }

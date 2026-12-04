@@ -31,10 +31,27 @@ export const env = {
   get aiMonthlyLimit() { return Number(process.env.AI_MONTHLY_QUESTION_LIMIT || 500); },
   get resendKey() { return process.env.RESEND_API_KEY || ""; },
   get emailFrom() { return process.env.EMAIL_FROM || "Doorstep <no-reply@example.com>"; },
+  // Billing (Stripe): one subscription per brokerage, priced per active agent seat.
   get stripeKey() { return process.env.STRIPE_SECRET_KEY || ""; },
   get stripeWebhookSecret() { return process.env.STRIPE_WEBHOOK_SECRET || ""; },
-  get stripePricePerDeal() { return process.env.STRIPE_PRICE_PER_DEAL || ""; },
-  get stripePriceMonthly() { return process.env.STRIPE_PRICE_MONTHLY || ""; },
+  get stripePricePerAgent() { return process.env.STRIPE_PRICE_PER_AGENT || ""; },
+  // Tests only: point the Stripe client at a local fake.
+  get stripeApiBase() { return process.env.STRIPE_API_BASE || ""; },
+  get billingTrialDays() { return Number(process.env.BILLING_TRIAL_DAYS || 14); },
+  get billingGraceDays() { return Number(process.env.BILLING_GRACE_DAYS || 7); },
+  // Test playground: simulated Stripe (no account needed). BILLING=off turns billing off there.
+  get billingSimulated() { return this.playground && process.env.BILLING !== "off"; },
+  // Billing is on once Stripe is fully configured (or simulated in the playground).
+  // Until then every brokerage can use Doorstep and sign-up needs the invite code.
+  get billingEnabled() { return this.billingSimulated || !!(this.stripeKey && this.stripePricePerAgent && this.stripeWebhookSecret); },
+  // Staff console: only these emails can create or use a staff account.
+  get staffEmails() {
+    const list = (process.env.STAFF_EMAILS || "").split(/[\s,;]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
+    if (this.playground) list.push("staff@demo.test");
+    return list;
+  },
+  // Staff must use an authenticator app, except in the test playground.
+  get requireStaffMfa() { return (process.env.REQUIRE_STAFF_MFA ?? (this.playground ? "false" : "true")) === "true"; },
   get sessionIdleMinutes() { return Number(process.env.SESSION_IDLE_MINUTES || 30); },
   get sessionMaxHours() { return Number(process.env.SESSION_MAX_HOURS || 12); },
   // Clients and helpers stay signed in on a device for this long after entering their code,
@@ -45,8 +62,8 @@ export const env = {
   get requireBrokerMfa() { return (process.env.REQUIRE_BROKER_MFA ?? (isProd ? "true" : "false")) === "true"; },
   // In production a file stays hidden unless a virus scanner actually ran.
   get requireVirusScan() { return (process.env.REQUIRE_VIRUS_SCAN ?? (isProd ? "true" : "false")) === "true"; },
-  // Invite code a new brokerage must enter to sign up (required in production until billing exists),
-  // so only brokerages you've given it to can create an account.
+  // Invite code a new brokerage must enter to sign up while billing is off (required in
+  // production until Stripe is configured), so only brokerages you've given it to can sign up.
   get signupCode() { return process.env.SIGNUP_CODE || ""; },
   // DocuSign app credentials (one for all of Doorstep; each brokerage connects its own DocuSign account).
   get docusignIntegrationKey() { return process.env.DOCUSIGN_INTEGRATION_KEY || ""; },

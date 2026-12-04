@@ -14,6 +14,8 @@ sed -i "s#^APP_URL=.*#APP_URL=${URL}#" .env
 
 for _ in $(seq 1 60); do pg_isready -h localhost -U postgres -q && break; sleep 1; done
 npm run --silent db:migrate >/dev/null
+# Adds anything new to the demo data (e.g. the staff account) without touching what's there.
+grep -q '^PLAYGROUND=true' .env && npm run --silent db:seed >/dev/null || true
 [ -d .next ] || npm run --silent build
 
 pkill -f "next-server" 2>/dev/null || true

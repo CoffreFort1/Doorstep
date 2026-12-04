@@ -22,6 +22,11 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
         else if (window.location.pathname.startsWith("/my")) window.location.href = "/signed-out";
       }
       if (err.code === "mfa_setup_required") window.location.href = "/broker/account?setup=mfa";
+      const onStaff = window.location.pathname.startsWith("/staff");
+      if (onStaff && (err.code === "staff_unauthenticated" || err.code === "staff_mfa_required") && !opts.quiet401 && !window.location.pathname.startsWith("/staff/login")) {
+        window.location.href = `/staff/login?${err.code === "staff_mfa_required" ? "step=mfa&" : ""}next=${encodeURIComponent(window.location.pathname)}`;
+      }
+      if (err.code === "staff_mfa_setup_required") window.location.href = "/staff/account?setup=mfa";
     }
     throw err;
   }

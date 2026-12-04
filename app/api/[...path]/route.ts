@@ -1,13 +1,16 @@
 // Every API endpoint, in one table. Each handler is marked:
-//   pub    - anyone (sign-in steps, health)
+//   pub    - anyone (sign-in steps, health, webhooks)
 //   any    - any signed-in person (broker, client or helper)
 //   broker - the broker only (and, in production, only with two-step sign-in on)
+//   staff  - Doorstep staff only (staff console; separate accounts and cookie)
+// While a brokerage hasn't added a card, or is read-only after billing problems,
+// its brokers can still read everything but every change is refused (see dispatch).
 // Services run as the signed-in person, so Postgres row-level security
 // applies to every query.
 import { NextResponse, type NextRequest } from "next/server";
 import { cookies } from "next/headers";
 import * as auth from "@/lib/auth";
-import { currentUser, clientIp, sessionCookie, checkOrigin, errorResponse } from "@/lib/http";
+import { currentUser, clientIp, sessionCookie, staffCookie, checkOrigin, errorResponse } from "@/lib/http";
 import { badRequest, forbidden, HttpError } from "@/lib/errors";
 import { env } from "@/lib/env";
 import { playgroundMailbox } from "@/lib/adapters/email";
@@ -22,6 +25,10 @@ import * as door from "@/lib/services/door";
 import * as askSvc from "@/lib/services/ask";
 import * as team from "@/lib/services/team";
 import * as signing from "@/lib/services/signing";
+import * as billing from "@/lib/billing";
+import * as staffAuth from "@/lib/staff-auth";
+import * as staff from "@/lib/services/staff";
+import type { StaffUser } from "@/lib/staff-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -30,23 +37,37 @@ type Params = Record<string, string>;
 interface Call { req: NextRequest; p: Params; user: SessionUser; ctx: { userId: string; ip: string | null }; body: () => Promise<any> }
 type Handler = (c: Call) => Promise<unknown>;
 type PublicHandler = (c: Omit<Call, "user" | "ctx">) => Promise<unknown>;
-type Access = "pub" | "any" | "broker" | "broker-setup";
-interface Route { method: string; pattern: string; access: Access; handler: Handler | PublicHandler }
+type Access = "pub" | "any" | "broker" | "broker-setup" | "staff" | "staff-setup";
+interface StaffCall { req: NextRequest; p: Params; staff: StaffUser; ctx: staff.StaffCtx; body: () => Promise<any> }
+type StaffHandler = (c: StaffCall) => Promise<unknown>;
+interface Route { method: string; pattern: string; access: Access; handler: Handler | PublicHandler | StaffHandler }
 const routes: Route[] = [];
 const pub = (m: string, p: string, h: PublicHandler) => routes.push({ method: m, pattern: p, access: "pub", handler: h });
 const any = (m: string, p: string, h: Handler) => routes.push({ method: m, pattern: p, access: "any", handler: h });
 const broker = (m: string, p: string, h: Handler) => routes.push({ method: m, pattern: p, access: "broker", handler: h });
 // Broker routes that stay open before two-step sign-in is set up (so it can be set up).
 const brokerSetup = (m: string, p: string, h: Handler) => routes.push({ method: m, pattern: p, access: "broker-setup", handler: h });
+const staffOnly = (m: string, p: string, h: StaffHandler) => routes.push({ method: m, pattern: p, access: "staff", handler: h });
+// Staff routes open before the authenticator app is set up (so it can be set up).
+const staffSetup = (m: string, p: string, h: StaffHandler) => routes.push({ method: m, pattern: p, access: "staff-setup", handler: h });
+
+// Changes that stay allowed while a brokerage is read-only for billing: they only read
+// (opening a document is a POST that mints a link), or they reduce what's billed.
+const ALLOWED_WHEN_READ_ONLY = new Set([
+  "POST docs/:id/link", "POST people/:id/link", "POST deals/:dealId/ask", "POST signatures/:id/refresh", "POST signatures/:id/sign",
+  "POST auth/logout-all", "PATCH team/members/:id", "DELETE team/invites/:id", "DELETE docusign",
+]);
 
 const ua = (req: NextRequest) => req.headers.get("user-agent");
 const sessionToken = async () => (await cookies()).get(auth.SESSION_COOKIE)?.value;
+const staffToken = async () => (await cookies()).get(staffAuth.STAFF_COOKIE)?.value;
 
 // --- Health and playground ------------------------------------------------------
 pub("GET", "health", async () => ({ ok: true }));
 pub("GET", "playground", async () => {
   if (!env.playground) return { enabled: false };
-  return { enabled: true, brokerEmail: "dana@demo.test", agentEmail: "marco@demo.test", password: "demo-password-1", signupCode: env.signupCode || null };
+  return { enabled: true, brokerEmail: "dana@demo.test", agentEmail: "marco@demo.test", staffEmail: "staff@demo.test", password: "demo-password-1",
+    signupCode: env.billingEnabled ? null : env.signupCode || null, billingSimulated: env.billingSimulated };
 });
 pub("GET", "playground/mailbox", async () => {
   if (!env.playground) throw new HttpError(404, "Not found");
@@ -54,11 +75,14 @@ pub("GET", "playground/mailbox", async () => {
 });
 
 // --- Brokerage sign-up, agent invitations and broker sign-in ------------------------
-pub("GET", "signup", async () => ({ codeRequired: env.isProd || !!env.signupCode }));
+// Once billing is on, anyone can sign up (they add a card before using Doorstep).
+// Until then, an invite code limits sign-ups to brokerages you've chosen.
+const signupCodeRequired = () => !env.billingEnabled && (env.isProd || !!env.signupCode);
+pub("GET", "signup", async () => ({ codeRequired: signupCodeRequired(), billing: env.billingEnabled, trialDays: env.billingTrialDays }));
 pub("POST", "signup", async ({ req, body }) => {
   const b = await body();
-  if (env.isProd && !env.signupCode) throw new HttpError(403, "Sign-ups are closed on this server");
-  if (env.signupCode) {
+  if (signupCodeRequired() && !env.signupCode) throw new HttpError(403, "Sign-ups are closed on this server");
+  if (signupCodeRequired()) {
     const a = Buffer.from(String(b.code ?? "").trim()), k = Buffer.from(env.signupCode);
     if (a.length !== k.length || !(await import("node:crypto")).timingSafeEqual(a, k)) throw new HttpError(403, "That invite code isn't right");
   }
@@ -69,6 +93,8 @@ pub("POST", "signup", async ({ req, body }) => {
 pub("GET", "join/:token", async ({ p }) => auth.getBrokerInvite(p.token));
 pub("POST", "join/:token", async ({ req, p, body }) => {
   const token = await auth.acceptBrokerInvite(p.token, await body(), clientIp(req), ua(req));
+  const joined = await auth.getSessionUser(token);
+  if (joined?.firmId) await billing.syncSeats(joined.firmId); // one more paid seat
   return sessionCookie(NextResponse.json({ ok: true }), token, "broker");
 });
 pub("POST", "auth/login", async ({ req, body }) => {
@@ -152,6 +178,62 @@ pub("GET", "docusign/signed/:id", async ({ req, p }) => {
 });
 pub("POST", "docusign/webhook/:id/:token", async ({ p }) => { await signing.webhook(p.id, p.token); return { ok: true }; });
 
+// --- Billing (Stripe) -------------------------------------------------------------------
+// Back from Stripe Checkout / the customer portal: confirm with Stripe, then show the billing page.
+pub("GET", "billing/return", async ({ req }) => {
+  const u = await userOrLogin(req);
+  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/billing", req.url));
+  try {
+    const r = await billing.completeCheckout(u, req.nextUrl.searchParams.get("session_id") ?? "");
+    return NextResponse.redirect(new URL(`/broker/billing?checkout=${r.completed ? "done" : "pending"}`, req.url));
+  } catch (e) {
+    return NextResponse.redirect(new URL(`/broker/billing?checkout=error&message=${encodeURIComponent((e as Error).message).slice(0, 300)}`, req.url));
+  }
+});
+pub("GET", "billing/portal-return", async ({ req }) => {
+  const u = await userOrLogin(req);
+  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/billing", req.url));
+  if (u.firmId) { await billing.refreshFirm(u.firmId).catch(() => {}); await billing.syncSeats(u.firmId); }
+  return NextResponse.redirect(new URL("/broker/billing", req.url));
+});
+// Stripe's servers call this; the signature is checked and the subscription re-read from Stripe.
+pub("POST", "billing/webhook", async ({ req }) => billing.handleWebhook(await req.text(), req.headers.get("stripe-signature")));
+
+// --- Staff console sign-in ------------------------------------------------------------
+pub("POST", "staff/login", async ({ req, body }) => {
+  const b = await body();
+  const { token, mfaRequired } = await staffAuth.staffLogin(b.email ?? "", b.password ?? "", clientIp(req), ua(req));
+  return staffCookie(NextResponse.json({ ok: true, mfaRequired }), token);
+});
+pub("POST", "staff/mfa", async ({ body }) => {
+  const t = await staffToken();
+  if (!t) throw new HttpError(401, "Please sign in", "staff_unauthenticated");
+  await staffAuth.staffVerifyMfa(t, (await body()).code ?? "");
+  return { ok: true };
+});
+pub("POST", "staff/logout", async () => {
+  const t = await staffToken();
+  if (t) await staffAuth.staffLogout(t);
+  return staffCookie(NextResponse.json({ ok: true }), null);
+});
+pub("POST", "staff/link", async ({ req, body }) => { await staffAuth.requestStaffLink((await body()).email ?? "", clientIp(req)); return { ok: true }; });
+pub("GET", "staff/link/:token", async ({ p }) => staffAuth.staffLinkInfo(p.token));
+pub("POST", "staff/link/:token", async ({ req, p, body }) => {
+  const { token, mfaRequired } = await staffAuth.useStaffLink(p.token, await body(), clientIp(req), ua(req));
+  return staffCookie(NextResponse.json({ ok: true, mfaRequired }), token);
+});
+staffSetup("GET", "staff/me", async ({ staff: s }) => ({ id: s.id, email: s.email, name: s.name, totpEnabled: s.totpEnabled, mfaRequired: env.requireStaffMfa }));
+staffSetup("POST", "staff/totp/setup", async ({ staff: s }) => staffAuth.staffTotpBegin(s));
+staffSetup("POST", "staff/totp/enable", async ({ staff: s, body }) => { await staffAuth.staffTotpConfirm(s, (await body()).code ?? ""); return { ok: true }; });
+staffOnly("GET", "staff/firms", async ({ req }) => staff.listFirms(req.nextUrl.searchParams.get("q") ?? "", req.nextUrl.searchParams.get("state") ?? ""));
+staffOnly("GET", "staff/firms/:id", async ({ p }) => staff.getFirm(p.id));
+staffOnly("POST", "staff/firms/:id/suspend", async ({ ctx, p, body }) => { await staff.suspend(ctx, p.id, (await body()).reason); return { ok: true }; });
+staffOnly("POST", "staff/firms/:id/unsuspend", async ({ ctx, p, body }) => { await staff.unsuspend(ctx, p.id, (await body()).reason); return { ok: true }; });
+staffOnly("POST", "staff/firms/:id/comp", async ({ ctx, p, body }) => { await staff.setComped(ctx, p.id, true, (await body()).reason); return { ok: true }; });
+staffOnly("POST", "staff/firms/:id/uncomp", async ({ ctx, p, body }) => { await staff.setComped(ctx, p.id, false, (await body()).reason); return { ok: true }; });
+staffOnly("POST", "staff/firms/:id/refresh", async ({ ctx, p }) => { await staff.refreshBilling(ctx, p.id); return { ok: true }; });
+staffOnly("GET", "staff/audit", async () => staff.staffAuditRecent());
+
 // --- Anyone signed in -----------------------------------------------------------------
 any("GET", "me", async ({ user }) => {
   const extra = await withUser(user.id, async (db) => (await db.query(
@@ -208,6 +290,9 @@ brokerSetup("PATCH", "me", async ({ user, body }) => {
     [user.id, b.name?.trim() ?? null, b.phone?.trim() ?? null]));
   return { ok: true };
 });
+broker("GET", "billing", ({ user }) => billing.summary(user));
+broker("POST", "billing/checkout", ({ user }) => billing.startCheckout(user));
+broker("POST", "billing/portal", ({ user }) => billing.portal(user));
 broker("GET", "docusign", ({ ctx }) => signing.connectionStatus(ctx));
 broker("POST", "docusign/connect", ({ ctx }) => signing.connectStart(ctx));
 broker("DELETE", "docusign", async ({ ctx }) => { await signing.disconnect(ctx); return { ok: true }; });
@@ -223,7 +308,11 @@ broker("GET", "team", ({ ctx }) => team.getTeam(ctx));
 broker("PATCH", "team", async ({ ctx, body }) => { await team.updateFirm(ctx, await body()); return { ok: true }; });
 broker("POST", "team/invites", async ({ ctx, body }) => team.inviteAgent(ctx, await body()));
 broker("DELETE", "team/invites/:id", async ({ ctx, p }) => { await team.revokeInvite(ctx, p.id); return { ok: true }; });
-broker("PATCH", "team/members/:id", async ({ ctx, p, body }) => { await team.updateMember(ctx, p.id, await body()); return { ok: true }; });
+broker("PATCH", "team/members/:id", async ({ ctx, p, body, user }) => {
+  await team.updateMember(ctx, p.id, await body());
+  if (user.firmId) await billing.syncSeats(user.firmId); // deactivating or reactivating changes the paid seats
+  return { ok: true };
+});
 broker("POST", "deals", async ({ ctx, body }) => deals.createDeal(ctx, await body()));
 broker("GET", "templates", async () => Object.entries(deals.TEMPLATES).map(([id, t]) => ({ id, label: t.label, steps: t.items.length })));
 broker("GET", "deals/:dealId", ({ ctx, p }) => deals.getDealForBroker(ctx, p.dealId));
@@ -262,6 +351,16 @@ async function dispatch(req: NextRequest, { params }: { params: Promise<{ path: 
       const text = req.method === "GET" ? "" : await req.text();
       return await fake.fakeApi(req.method, path.slice(2), req.headers.get("authorization"), text ? JSON.parse(text) : {}, req.nextUrl.searchParams);
     }
+    // Test playground only: simulated Stripe (does nothing unless PLAYGROUND=true).
+    if (path[0] === "dev" && path[1] === "stripe" && env.playground) {
+      const fake = await import("@/lib/dev/fake-stripe");
+      if (path[2] === "v1") {
+        const form = new URLSearchParams(req.method === "GET" ? req.nextUrl.search : await req.text());
+        const r = fake.fakeStripeApi(req.method, path.slice(3), req.headers.get("authorization"), form);
+        return NextResponse.json(r.body, { status: r.status });
+      }
+      return await fake.fakeStripePage(req.method, path.slice(2), req.method === "POST" ? new URLSearchParams(await req.text()) : null);
+    }
     const candidates = routes.map((r) => ({ r, p: match(r.pattern, path) })).filter((x) => x.p);
     if (!candidates.length) return NextResponse.json({ error: "Not found" }, { status: 404 });
     const hit = candidates.find((x) => x.r.method === req.method);
@@ -275,6 +374,12 @@ async function dispatch(req: NextRequest, { params }: { params: Promise<{ path: 
     let out: unknown;
     if (hit.r.access === "pub") {
       out = await (hit.r.handler as PublicHandler)({ req, p: hit.p!, body });
+    } else if (hit.r.access === "staff" || hit.r.access === "staff-setup") {
+      const s = await staffAuth.getStaffUser(await staffToken());
+      if (!s) throw new HttpError(401, "Please sign in", "staff_unauthenticated");
+      if (!s.mfaPassed) throw new HttpError(401, "Enter the code from your authenticator app", "staff_mfa_required");
+      if (hit.r.access === "staff" && env.requireStaffMfa && !s.totpEnabled) throw new HttpError(403, "Set up your authenticator app to continue", "staff_mfa_setup_required");
+      out = await (hit.r.handler as StaffHandler)({ req, p: hit.p!, staff: s, ctx: { staff: s, ip: clientIp(req) }, body });
     } else {
       const user = await currentUser();
       if (hit.r.access !== "any") {
@@ -282,6 +387,11 @@ async function dispatch(req: NextRequest, { params }: { params: Promise<{ path: 
         if (hit.r.access === "broker" && env.requireBrokerMfa && !user.totpEnabled) {
           throw new HttpError(403, "Turn on two-step sign-in to continue", "mfa_setup_required");
         }
+      }
+      // Billing: a brokerage without a card, or read-only after the grace period, can't change anything.
+      if (user.kind === "broker" && !["GET", "HEAD"].includes(req.method) && hit.r.access !== "broker-setup"
+          && !hit.r.pattern.startsWith("billing") && !ALLOWED_WHEN_READ_ONLY.has(`${req.method} ${hit.r.pattern}`)) {
+        await billing.assertCanWrite(user.firmId);
       }
       out = await (hit.r.handler as Handler)({ req, p: hit.p!, user, ctx: { userId: user.id, ip: clientIp(req) }, body });
     }

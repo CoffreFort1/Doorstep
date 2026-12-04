@@ -15,7 +15,7 @@ export function CenterBox({ title, sub, children }: { title: string; sub?: React
   );
 }
 
-interface Playground { enabled: boolean; brokerEmail?: string | null; agentEmail?: string | null; password?: string; signupCode?: string | null }
+interface Playground { enabled: boolean; brokerEmail?: string | null; agentEmail?: string | null; staffEmail?: string | null; password?: string; signupCode?: string | null; billingSimulated?: boolean }
 let cache: Promise<Playground> | null = null;
 export function usePlayground() {
   const [p, setP] = useState<Playground | null>(null);

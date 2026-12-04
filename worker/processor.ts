@@ -90,6 +90,7 @@ export async function runJob(job: Job) {
     case "process_file": return processFile(job.payload.fileId);
     case "notify": return notify(job.payload as never);
     case "signature_refresh": { const { refreshRequest } = await import("../lib/services/signing"); await refreshRequest(job.payload.requestId); return; }
+    case "billing_seats": { const { syncSeatsJob } = await import("../lib/billing"); await syncSeatsJob(job.payload.firmId); return; }
     default: throw new Error(`Unknown job kind ${job.kind}`);
   }
 }

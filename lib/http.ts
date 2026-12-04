@@ -24,6 +24,12 @@ export function sessionCookie(res: NextResponse, token: string | null, kind: "br
   return res;
 }
 
+/** Staff console cookie: separate from brokers', never sent on cross-site requests. */
+export function staffCookie(res: NextResponse, token: string | null) {
+  res.cookies.set("ds_staff", token ?? "", { httpOnly: true, secure: env.isProd, sameSite: "strict", path: "/", maxAge: token ? 8 * 3600 : 0 });
+  return res;
+}
+
 /** Blocks cross-site form posts: state-changing requests must come from our own origin. */
 export function checkOrigin(req: NextRequest) {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return;
