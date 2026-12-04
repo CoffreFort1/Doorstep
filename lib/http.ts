@@ -32,6 +32,9 @@ export function checkOrigin(req: NextRequest) {
   if (!origin) return; // non-browser clients; cookies are SameSite=Lax regardless
   try {
     const o = new URL(origin).host;
+    // Test playground only: GitHub Codespaces port forwarding rewrites Origin to
+    // localhost, which would otherwise block every sign-in. Never applies on a real server.
+    if (env.playground && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)) return;
     // Behind a proxy (Fly, Codespaces) the Host header may be internal; APP_URL is the public address.
     if (o !== host && o !== new URL(env.appUrl).host) throw new HttpError(403, "Cross-site request blocked");
   } catch (e) {
