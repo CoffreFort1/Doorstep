@@ -20,6 +20,8 @@ import * as checklist from "@/lib/services/checklist";
 import * as talk from "@/lib/services/conversation";
 import * as door from "@/lib/services/door";
 import * as askSvc from "@/lib/services/ask";
+import * as team from "@/lib/services/team";
+import * as signing from "@/lib/services/signing";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,27 +45,30 @@ const sessionToken = async () => (await cookies()).get(auth.SESSION_COOKIE)?.val
 // --- Health and playground ------------------------------------------------------
 pub("GET", "health", async () => ({ ok: true }));
 pub("GET", "playground", async () => {
-  if (!env.playground) return { enabled: false, accounts: [] };
-  const { withAdmin } = await import("@/lib/db");
-  const brokerRow = await withAdmin(async (db) => (await db.query("select email from users where role = 'broker'")).rows[0]);
-  return { enabled: true, brokerEmail: brokerRow?.email ?? null, password: "demo-password-1" };
+  if (!env.playground) return { enabled: false };
+  return { enabled: true, brokerEmail: "dana@demo.test", agentEmail: "marco@demo.test", password: "demo-password-1", signupCode: env.signupCode || null };
 });
 pub("GET", "playground/mailbox", async () => {
   if (!env.playground) throw new HttpError(404, "Not found");
   return playgroundMailbox();
 });
 
-// --- First-run setup and broker sign-in -------------------------------------------
-pub("GET", "setup", async () => ({ needsSetup: !(await auth.brokerExists()) }));
-pub("POST", "setup", async ({ req, body }) => {
+// --- Brokerage sign-up, agent invitations and broker sign-in ------------------------
+pub("GET", "signup", async () => ({ codeRequired: env.isProd || !!env.signupCode }));
+pub("POST", "signup", async ({ req, body }) => {
   const b = await body();
-  if (env.isProd && !env.setupKey) throw new HttpError(403, "Set SETUP_KEY on the server before creating the broker account");
-  if (env.setupKey) {
-    const a = Buffer.from(String(b.setupKey ?? "")), k = Buffer.from(env.setupKey);
-    if (a.length !== k.length || !(await import("node:crypto")).timingSafeEqual(a, k)) throw new HttpError(403, "That setup key isn't right. Use the link with ?key= from your setup guide.");
+  if (env.isProd && !env.signupCode) throw new HttpError(403, "Sign-ups are closed on this server");
+  if (env.signupCode) {
+    const a = Buffer.from(String(b.code ?? "").trim()), k = Buffer.from(env.signupCode);
+    if (a.length !== k.length || !(await import("node:crypto")).timingSafeEqual(a, k)) throw new HttpError(403, "That invite code isn't right");
   }
-  await auth.createBroker(b);
+  await auth.createFirmWithOwner(b);
   const { token } = await auth.login(b.email, b.password, clientIp(req), ua(req));
+  return sessionCookie(NextResponse.json({ ok: true }), token, "broker");
+});
+pub("GET", "join/:token", async ({ p }) => auth.getBrokerInvite(p.token));
+pub("POST", "join/:token", async ({ req, p, body }) => {
+  const token = await auth.acceptBrokerInvite(p.token, await body(), clientIp(req), ua(req));
   return sessionCookie(NextResponse.json({ ok: true }), token, "broker");
 });
 pub("POST", "auth/login", async ({ req, body }) => {
@@ -107,10 +112,51 @@ pub("POST", "door/:token/verify", async ({ req, p, body }) => {
   return sessionCookie(NextResponse.json({ ok: true, dealId }), token, "door");
 });
 
+// --- DocuSign return pages and webhook ------------------------------------------------
+// DocuSign sends the person's browser back here; we confirm the real status with DocuSign.
+async function userOrLogin(req: NextRequest) {
+  const u = await auth.getSessionUser(await sessionToken());
+  return u && u.mfaPassed ? u : null;
+}
+pub("GET", "docusign/callback", async ({ req }) => {
+  const u = await userOrLogin(req);
+  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/team", req.url));
+  const sp = req.nextUrl.searchParams;
+  try {
+    if (sp.get("error")) throw new Error(sp.get("error_description") || sp.get("error") || "cancelled");
+    await signing.connectCallback({ userId: u.id, ip: clientIp(req) }, sp.get("code") ?? "", sp.get("state") ?? "");
+    return NextResponse.redirect(new URL("/broker/team?docusign=connected", req.url));
+  } catch (e) {
+    return NextResponse.redirect(new URL(`/broker/team?docusign=error&message=${encodeURIComponent((e as Error).message).slice(0, 300)}`, req.url));
+  }
+});
+pub("GET", "docusign/sent/:id", async ({ req, p }) => {
+  const u = await userOrLogin(req);
+  if (!u) return NextResponse.redirect(new URL("/login", req.url));
+  const event = req.nextUrl.searchParams.get("event") ?? "";
+  const dealId = await withUser(u.id, async (db) => (await db.query("select deal_id from signature_requests where id = $1", [p.id])).rows[0]?.deal_id);
+  if (!dealId) return NextResponse.redirect(new URL("/broker", req.url));
+  const status = await signing.refreshRequest(p.id).catch(() => "unknown");
+  return NextResponse.redirect(new URL(`/broker/deals/${dealId}?signing=${status === "sent" || status === "delivered" ? "sent" : event === "save" || status === "draft" ? "saved" : status}`, req.url));
+});
+pub("GET", "docusign/signed/:id", async ({ req, p }) => {
+  const u = await userOrLogin(req);
+  if (!u) return NextResponse.redirect(new URL("/signed-out", req.url));
+  const event = (req.nextUrl.searchParams.get("event") ?? "").replace(/[^a-z_]/g, "");
+  const dealId = await withUser(u.id, async (db) => (await db.query("select deal_id from signature_requests where id = $1", [p.id])).rows[0]?.deal_id);
+  if (!dealId) return NextResponse.redirect(new URL("/my", req.url));
+  await signing.refreshRequest(p.id).catch(() => {});
+  const { runInlineJobs } = await import("@/lib/services/jobs");
+  await runInlineJobs();
+  return NextResponse.redirect(new URL(`/my/${dealId}?signed=${event || "back"}`, req.url));
+});
+pub("POST", "docusign/webhook/:id/:token", async ({ p }) => { await signing.webhook(p.id, p.token); return { ok: true }; });
+
 // --- Anyone signed in -----------------------------------------------------------------
 any("GET", "me", async ({ user }) => {
-  const extra = await withUser(user.id, async (db) => (await db.query("select phone, firm from users where id = $1", [user.id])).rows[0]);
-  return { id: user.id, email: user.email, name: user.name, role: user.role, totpEnabled: user.totpEnabled, mfaRequired: env.requireBrokerMfa, ...extra };
+  const extra = await withUser(user.id, async (db) => (await db.query(
+    "select u.phone, f.name as firm, f.phone as firm_phone from users u left join firms f on f.id = u.firm_id where u.id = $1", [user.id])).rows[0]);
+  return { id: user.id, email: user.email, name: user.name, role: user.role, firmRole: user.firmRole, totpEnabled: user.totpEnabled, mfaRequired: env.requireBrokerMfa, ...extra };
 });
 any("POST", "auth/logout-all", async ({ user }) => { await auth.logoutAll(user.id); return sessionCookie(NextResponse.json({ ok: true }), null); });
 any("GET", "doors", ({ ctx }) => door.myDoors(ctx));
@@ -137,6 +183,8 @@ any("POST", "items/:id/done", async ({ ctx, p, body }) => { await checklist.setD
 any("POST", "docs/:id/link", async ({ ctx, p, body }) => docs.openLink(ctx, p.id, !!(await body().catch(() => ({}))).inline));
 any("GET", "docs/:id/comments", ({ ctx, p }) => talk.listComments(ctx, p.id));
 any("POST", "docs/:id/comments", async ({ ctx, p, body }) => talk.addComment(ctx, p.id, await body()));
+any("GET", "deals/:dealId/signatures", ({ ctx, p }) => signing.listForDeal(ctx, p.dealId));
+any("POST", "signatures/:id/sign", ({ ctx, p }) => signing.signingUrl(ctx, p.id));
 any("GET", "file/:token", async ({ ctx, p }) => {
   const f = await docs.serveLink(ctx, p.token);
   const ext = { "application/pdf": ".pdf", "image/png": ".png", "image/jpeg": ".jpg" }[f.mime] ?? "";
@@ -156,11 +204,26 @@ brokerSetup("POST", "auth/totp/disable", async ({ user, body }) => { await auth.
 brokerSetup("PATCH", "me", async ({ user, body }) => {
   const b = await body();
   if (b.name !== undefined && !String(b.name).trim()) throw badRequest("Enter your name");
-  await withUser(user.id, (db) => db.query("update users set name = coalesce($2, name), firm = coalesce($3, firm), phone = coalesce($4, phone) where id = $1",
-    [user.id, b.name?.trim() ?? null, b.firm?.trim() ?? null, b.phone?.trim() ?? null]));
+  await withUser(user.id, (db) => db.query("update users set name = coalesce($2, name), phone = coalesce($3, phone) where id = $1",
+    [user.id, b.name?.trim() ?? null, b.phone?.trim() ?? null]));
   return { ok: true };
 });
-broker("GET", "deals", ({ ctx }) => deals.listDeals(ctx));
+broker("GET", "docusign", ({ ctx }) => signing.connectionStatus(ctx));
+broker("POST", "docusign/connect", ({ ctx }) => signing.connectStart(ctx));
+broker("DELETE", "docusign", async ({ ctx }) => { await signing.disconnect(ctx); return { ok: true }; });
+broker("POST", "docs/:id/sign", async ({ ctx, p, body }) => signing.createRequest(ctx, p.id, await body()));
+broker("POST", "signatures/:id/sender", ({ ctx, p }) => signing.reopenSender(ctx, p.id));
+broker("POST", "signatures/:id/cancel", async ({ ctx, p }) => { await signing.cancelRequest(ctx, p.id); return { ok: true }; });
+broker("POST", "signatures/:id/refresh", async ({ ctx, p }) => {
+  await withUser(ctx.userId, async (db) => { if (!(await db.query("select 1 from signature_requests where id = $1", [p.id])).rowCount) throw new HttpError(404, "Not found"); });
+  return { status: await signing.refreshRequest(p.id) };
+});
+broker("GET", "deals", ({ ctx, req }) => deals.listDeals(ctx, req.nextUrl.searchParams.get("scope") === "mine" ? "mine" : "all"));
+broker("GET", "team", ({ ctx }) => team.getTeam(ctx));
+broker("PATCH", "team", async ({ ctx, body }) => { await team.updateFirm(ctx, await body()); return { ok: true }; });
+broker("POST", "team/invites", async ({ ctx, body }) => team.inviteAgent(ctx, await body()));
+broker("DELETE", "team/invites/:id", async ({ ctx, p }) => { await team.revokeInvite(ctx, p.id); return { ok: true }; });
+broker("PATCH", "team/members/:id", async ({ ctx, p, body }) => { await team.updateMember(ctx, p.id, await body()); return { ok: true }; });
 broker("POST", "deals", async ({ ctx, body }) => deals.createDeal(ctx, await body()));
 broker("GET", "templates", async () => Object.entries(deals.TEMPLATES).map(([id, t]) => ({ id, label: t.label, steps: t.items.length })));
 broker("GET", "deals/:dealId", ({ ctx, p }) => deals.getDealForBroker(ctx, p.dealId));
@@ -189,6 +252,16 @@ function match(pattern: string, path: string[]): Params | null {
 async function dispatch(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
   try {
     const { path } = await params;
+    // Test playground only: simulated DocuSign (does nothing unless PLAYGROUND=true).
+    if (path[0] === "dev" && path[1] === "docusign" && env.playground) {
+      const fake = await import("@/lib/dev/fake-docusign");
+      if (path[2] === "view") {
+        const form = req.method === "POST" ? new URLSearchParams(await req.text()) : null;
+        return await fake.fakeView(req.method, path.slice(3), req.nextUrl.searchParams, form);
+      }
+      const text = req.method === "GET" ? "" : await req.text();
+      return await fake.fakeApi(req.method, path.slice(2), req.headers.get("authorization"), text ? JSON.parse(text) : {}, req.nextUrl.searchParams);
+    }
     const candidates = routes.map((r) => ({ r, p: match(r.pattern, path) })).filter((x) => x.p);
     if (!candidates.length) return NextResponse.json({ error: "Not found" }, { status: 404 });
     const hit = candidates.find((x) => x.r.method === req.method);

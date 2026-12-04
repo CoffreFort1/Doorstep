@@ -1,0 +1,100 @@
+# Render Blueprint: one click creates Doorstep's website and its background worker.
+# Docs: https://render.com/docs/blueprint-spec
+#
+# You'll be asked for the values marked "sync: false" (database, storage, email,
+# DocuSign keys). Secrets marked "generateValue" are created for you and shared
+# by both services through the "doorstep-secrets" group.
+
+envVarGroups:
+  - name: doorstep-secrets
+    envVars:
+      - key: APP_SECRET            # encrypts stored files and two-step secrets. Never change it once in use.
+        generateValue: true
+      - key: DB_APP_PASSWORD       # password of the restricted database user the app connects as
+        generateValue: true
+      - key: SIGNUP_CODE           # invite code new brokerages enter at /signup (see it in the Render dashboard)
+        generateValue: true
+      - key: STORAGE_DRIVER
+        value: s3
+      - key: S3_FORCE_PATH_STYLE
+        value: "true"
+      - key: INLINE_JOBS
+        value: "false"
+      - key: DOCUSIGN_ENV
+        value: demo                # change to "production" after DocuSign approves your app
+      - key: MAX_UPLOAD_MB
+        value: "50"
+
+services:
+  - type: web
+    name: doorstep-web
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh scripts/start-web.sh
+    plan: 0.5c-512mb
+    healthCheckPath: /api/health
+    preDeployCommand: npm run db:migrate   # sets up / updates the database before each release
+    envVars:
+      - fromGroup: doorstep-secrets
+      - key: APP_URL               # e.g. https://doorstep-web.onrender.com, or your own domain later
+        sync: false
+      - key: DATABASE_URL_ADMIN    # Supabase connection string (see docs/render-setup.md)
+        sync: false
+      - key: DATABASE_SSL_CA       # Supabase's SSL certificate, pasted in full
+        sync: false
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_REGION
+        sync: false
+      - key: S3_BUCKET
+        value: doorstep-files
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM            # e.g. Doorstep <no-reply@mail.yourdomain.com>
+        sync: false
+      - key: DOCUSIGN_INTEGRATION_KEY
+        sync: false
+      - key: DOCUSIGN_SECRET_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY     # optional: plain-English answers in "Ask about your deal"
+        sync: false
+
+  - type: worker
+    name: doorstep-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: sh scripts/start-worker.sh
+    plan: 1c-2g                    # the virus scanner needs about 1.5 GB of memory
+    envVars:
+      - fromGroup: doorstep-secrets
+      # The worker uses the same values you entered for the website.
+      - key: APP_URL
+        fromService: { type: web, name: doorstep-web, envVarKey: APP_URL }
+      - key: DATABASE_URL_ADMIN
+        fromService: { type: web, name: doorstep-web, envVarKey: DATABASE_URL_ADMIN }
+      - key: DATABASE_SSL_CA
+        fromService: { type: web, name: doorstep-web, envVarKey: DATABASE_SSL_CA }
+      - key: S3_ENDPOINT
+        fromService: { type: web, name: doorstep-web, envVarKey: S3_ENDPOINT }
+      - key: S3_REGION
+        fromService: { type: web, name: doorstep-web, envVarKey: S3_REGION }
+      - key: S3_BUCKET
+        fromService: { type: web, name: doorstep-web, envVarKey: S3_BUCKET }
+      - key: S3_ACCESS_KEY_ID
+        fromService: { type: web, name: doorstep-web, envVarKey: S3_ACCESS_KEY_ID }
+      - key: S3_SECRET_ACCESS_KEY
+        fromService: { type: web, name: doorstep-web, envVarKey: S3_SECRET_ACCESS_KEY }
+      - key: RESEND_API_KEY
+        fromService: { type: web, name: doorstep-web, envVarKey: RESEND_API_KEY }
+      - key: EMAIL_FROM
+        fromService: { type: web, name: doorstep-web, envVarKey: EMAIL_FROM }
+      - key: DOCUSIGN_INTEGRATION_KEY
+        fromService: { type: web, name: doorstep-web, envVarKey: DOCUSIGN_INTEGRATION_KEY }
+      - key: DOCUSIGN_SECRET_KEY
+        fromService: { type: web, name: doorstep-web, envVarKey: DOCUSIGN_SECRET_KEY }
+      - key: ANTHROPIC_API_KEY
+        fromService: { type: web, name: doorstep-web, envVarKey: ANTHROPIC_API_KEY }

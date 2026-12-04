@@ -18,7 +18,7 @@ export async function getDoor(ctx: Ctx, dealId: string) {
     const q = async (sql: string, p: unknown[] = [dealId]) => (await db.query(sql, p)).rows;
     const [me] = await q(`select dp.id as deal_person_id, dp.role, dp.can_act, dp.last_read_at, dp.last_seen_at, u.name from deal_people dp join users u on u.id = dp.user_id
                           where dp.deal_id = $1 and dp.user_id = $2 and dp.removed_at is null`, [dealId, ctx.userId]);
-    const [broker] = await q("select u.name, u.firm, u.phone, u.email from deals d join users u on u.id = d.broker_id where d.id = $1");
+    const [broker] = await q("select u.name, f.name as firm, coalesce(u.phone, f.phone) as phone, u.email from deals d join users u on u.id = d.broker_id join firms f on f.id = d.firm_id where d.id = $1");
     const items = await q(`select i.id, i.label, i.kind, i.who, i.done, i.done_at, i.doc_id, i.sign_url, i.position
                            from checklist_items i where i.deal_id = $1 and i.deleted_at is null order by i.position, i.created_at`);
     const documents = await q(
@@ -34,10 +34,18 @@ export async function getDoor(ctx: Ctx, dealId: string) {
       ? await q(`select dp.id, dp.relation, dp.can_act, u.name, u.email from deal_people dp join users u on u.id = dp.user_id
                  where dp.deal_id = $1 and dp.role = 'helper' and dp.removed_at is null order by dp.created_at`)
       : [];
+    const signatures = await q(
+      `select r.id, r.document_id, r.item_id, r.status, f.name as document_name,
+              s.status as my_status, s.routing_order,
+              (select count(*) from signature_signers x where x.request_id = r.id and x.status = 'pending' and x.routing_order < s.routing_order)::int as waiting_on_others
+       from signature_requests r join documents f on f.id = r.document_id
+       join signature_signers s on s.request_id = r.id
+       join deal_people dp on dp.id = s.deal_person_id and dp.user_id = $2
+       where r.deal_id = $1 and r.status in ('sent', 'delivered', 'completed') order by r.created_at desc`, [dealId, ctx.userId]);
     const unread = messages.filter((m) => m.sender_id !== ctx.userId && new Date(m.created_at) > new Date(me.last_read_at)).length;
     // Log a visit at most every 30 minutes, not on every refresh.
     if (!me.last_seen_at || Date.now() - new Date(me.last_seen_at).getTime() > 30 * 60_000) await log(db, ctx, dealId, "door.open", null);
     await db.query("select app.touch($1, false)", [dealId]);
-    return { deal: a.deal, me: { name: me.name, role: me.role, canAct: a.canAct }, broker, items, documents, messages, helpers, unread };
+    return { deal: a.deal, me: { name: me.name, role: me.role, canAct: a.canAct }, broker, items, documents, messages, helpers, unread, signatures };
   });
 }

@@ -1,9 +1,9 @@
 // Demo data for the test playground (never for real use).
 //   npm run db:seed
-// Broker: dana@demo.test / demo-password-1. Client links are in the playground mailbox.
+// Owner: dana@demo.test, agent: marco@demo.test (password demo-password-1). Client links are in the playground mailbox.
 import "./load-env";
 import { withAdmin, closePools } from "../lib/db";
-import { createBroker } from "../lib/auth";
+import { createFirmWithOwner, createBrokerInvite, acceptBrokerInvite, getSessionUser } from "../lib/auth";
 import * as deals from "../lib/services/deals";
 import * as people from "../lib/services/people";
 import * as docs from "../lib/services/documents";
@@ -15,11 +15,11 @@ import { makePdf } from "../tests/fixtures";
 if (process.env.NODE_ENV === "production" && process.env.PLAYGROUND !== "true") {
   console.error("Refusing to load demo data outside the test playground."); process.exit(1);
 }
-const exists = await withAdmin(async (db) => (await db.query("select 1 from users where role = 'broker'")).rowCount);
-if (exists) { console.log("A broker already exists; demo data not loaded."); await closePools(); process.exit(0); }
+const exists = await withAdmin(async (db) => (await db.query("select 1 from users where email = 'dana@demo.test'")).rowCount);
+if (exists) { console.log("Demo data is already loaded."); await closePools(); process.exit(0); }
 
-const brokerId = await createBroker({ email: "dana@demo.test", name: "Dana Ruiz", password: "demo-password-1", firm: "Ruiz Land & Commercial", phone: "(555) 201-4478" });
-const b = { userId: brokerId, ip: "127.0.0.1" };
+const firm = await createFirmWithOwner({ firmName: "Ruiz Land & Commercial", email: "dana@demo.test", name: "Dana Ruiz", password: "demo-password-1", phone: "(555) 201-4478" });
+const b = { userId: firm.userId, ip: "127.0.0.1" };
 const idOf = (email: string) => withAdmin(async (db) => ({ userId: (await db.query("select id from users where email = $1", [email])).rows[0].id as string, ip: "127.0.0.1" }));
 
 // --- 418 Prairie Ave (listing) -----------------------------------------------
@@ -67,9 +67,30 @@ await docs.uploadDocument(b, d2, { fileName: "contract.pdf", title: "Purchase co
     "Water rights\nSale includes 120 shares of the North Sterling Irrigation District and two registered wells."]) });
 await drainJobs();
 
+// --- A second agent with their own deal (Dana, the owner, sees it too) ------------
+const inviteToken = await createBrokerInvite(firm.firmId, firm.userId, "marco@demo.test", "agent");
+const marcoSession = await acceptBrokerInvite(inviteToken, { name: "Marco Diaz", password: "demo-password-1", phone: "(555) 201-7730" });
+const marco = { userId: (await getSessionUser(marcoSession))!.id, ip: "127.0.0.1" };
+const d3 = (await deals.createDeal(marco, { address: "12 Elm St", city: "Sterling", state: "CO", template: "sale" })).id;
+await people.addPerson(marco, d3, { email: "erin@demo.test", name: "Erin Novak", role: "client" });
+await docs.uploadDocument(marco, d3, { fileName: "offer.pdf", title: "Purchase contract", section: "review", note: "Your offer on 12 Elm St. Please review before we send it.",
+  data: makePdf(["Purchase contract\nBuyer Erin Novak offers $415,000 for 12 Elm St, Sterling CO.\nEarnest money: $8,000. Closing within 30 days of acceptance."]) });
+await drainJobs();
+
+// --- Playground: connect Dana's brokerage to the simulated DocuSign ------------------
+if (process.env.PLAYGROUND === "true") {
+  const { FAKE_TOKEN, internalBase } = await import("../lib/dev/fake-docusign");
+  const { encryptString } = await import("../lib/crypto");
+  await withAdmin((db) => db.query(
+    `insert into docusign_connections(firm_id, account_id, account_name, base_uri, access_token_enc, refresh_token_enc, expires_at, connected_by, connected_by_email)
+     values ($1, 'playground', 'Simulated DocuSign (playground)', $2, $3, $3, now() + interval '10 years', $4, 'dana@demo.test')`,
+    [firm.firmId, internalBase().replace(/\/restapi.*$/, ""), encryptString(FAKE_TOKEN), firm.userId]));
+}
+
 await closePools();
 console.log(`
 Demo data loaded.
-  Broker: dana@demo.test / demo-password-1
-  Clients (Walter, Karen, Teresa) open their pages from the links in the playground mailbox.
+  Brokerage owner: dana@demo.test / demo-password-1   (sees every deal in the brokerage)
+  Agent:           marco@demo.test / demo-password-1  (sees only his own deal)
+  Clients (Walter, Karen, Teresa, Erin) open their pages from the links in the playground mailbox.
 `);

@@ -89,6 +89,7 @@ export async function runJob(job: Job) {
   switch (job.kind) {
     case "process_file": return processFile(job.payload.fileId);
     case "notify": return notify(job.payload as never);
+    case "signature_refresh": { const { refreshRequest } = await import("../lib/services/signing"); await refreshRequest(job.payload.requestId); return; }
     default: throw new Error(`Unknown job kind ${job.kind}`);
   }
 }
@@ -116,4 +117,21 @@ export async function drainJobs(max = 50): Promise<number> {
     }
   }
   return n;
+}
+
+/**
+ * Periodic DocuSign upkeep (every few minutes from the worker loop):
+ *  - check envelopes still out for signature, in case a webhook was missed;
+ *  - refresh each brokerage's tokens weekly so the connection never lapses (refresh tokens last ~30 days).
+ */
+export async function docusignUpkeep() {
+  const { docusignConfigured, refreshConnection } = await import("../lib/docusign");
+  if (!docusignConfigured()) return;
+  const db = adminPool();
+  await db.query(
+    `insert into jobs(kind, payload) select 'signature_refresh', jsonb_build_object('requestId', r.id) from signature_requests r
+     where r.status in ('sent', 'delivered') and coalesce(r.last_checked_at, r.created_at) < now() - interval '15 minutes'
+       and not exists (select 1 from jobs j where j.kind = 'signature_refresh' and j.status in ('queued', 'running') and j.payload->>'requestId' = r.id::text)`);
+  const stale = (await db.query("select firm_id from docusign_connections where expires_at < now() - interval '6 days' and last_error is null")).rows;
+  for (const c of stale) await refreshConnection(c.firm_id).catch((e) => console.error("[worker] DocuSign refresh failed:", (e as Error).message));
 }

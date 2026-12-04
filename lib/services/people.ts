@@ -25,7 +25,7 @@ export async function addPerson(ctx: Ctx, dealId: string, input: {
     if (input.role === "client" && !a.isBroker) throw forbidden("Only your broker can add the client");
     if (input.role === "helper" && !(a.isBroker || (a.role === "client" && a.canAct))) throw forbidden("Only the client or broker can invite helpers");
     const inviter = (await db.query("select name from users where id = $1", [ctx.userId])).rows[0];
-    const broker = (await db.query("select u.name, u.firm from deals d join users u on u.id = d.broker_id where d.id = $1", [dealId])).rows[0];
+    const broker = (await db.query("select u.name, f.name as firm from deals d join users u on u.id = d.broker_id join firms f on f.id = d.firm_id where d.id = $1", [dealId])).rows[0];
     return { a, inviter, broker };
   });
 

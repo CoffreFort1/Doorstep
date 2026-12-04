@@ -8,22 +8,46 @@ create schema if not exists app;
 -- ---------------------------------------------------------------------------
 -- People and sign-in (managed by the trusted auth module)
 -- ---------------------------------------------------------------------------
+-- A brokerage (one customer of Doorstep). Every broker belongs to exactly one.
+create table firms (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  phone text,
+  status text not null default 'active' check (status in ('active', 'suspended')),
+  created_at timestamptz not null default now()
+);
+
 create table users (
   id uuid primary key default gen_random_uuid(),
   email text not null unique,
   name text not null,
   phone text,
-  firm text,                                   -- broker only
   role text not null check (role in ('broker', 'person')),
+  firm_id uuid references firms(id),           -- brokers only
+  firm_role text check (firm_role in ('owner', 'admin', 'agent')),
   password_hash text,                          -- broker only; clients never have passwords
   totp_secret text,
   totp_enabled boolean not null default false,
   disabled_at timestamptz,
   created_at timestamptz not null default now(),
-  constraint email_lower check (email = lower(email))
+  constraint email_lower check (email = lower(email)),
+  constraint broker_has_firm check ((role = 'broker') = (firm_id is not null and firm_role is not null))
 );
--- This edition supports exactly one broker.
-create unique index one_broker on users ((true)) where role = 'broker';
+create index on users(firm_id);
+
+-- Invitations for agents to join a brokerage.
+create table broker_invites (
+  id uuid primary key default gen_random_uuid(),
+  firm_id uuid not null references firms(id),
+  email text not null,
+  firm_role text not null check (firm_role in ('admin', 'agent')),
+  token_hash text not null unique,
+  invited_by uuid not null references users(id),
+  expires_at timestamptz not null,
+  accepted_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
 
 create table sessions (
   id uuid primary key default gen_random_uuid(),
@@ -56,7 +80,8 @@ create table auth_tokens (
 -- ---------------------------------------------------------------------------
 create table deals (
   id uuid primary key default gen_random_uuid(),
-  broker_id uuid not null references users(id),
+  firm_id uuid not null references firms(id),
+  broker_id uuid not null references users(id),     -- the agent handling the deal
   address text not null,
   city text,
   state text,
@@ -66,6 +91,9 @@ create table deals (
   created_at timestamptz not null default now(),
   closed_at timestamptz
 );
+
+create index on deals(firm_id);
+create index on deals(broker_id);
 
 create table deal_people (
   id uuid primary key default gen_random_uuid(),
@@ -221,10 +249,60 @@ create trigger activity_no_truncate before truncate on activity for each stateme
 create or replace function app.no_hard_delete() returns trigger language plpgsql as $$
 begin raise exception 'hard delete is not allowed on %', tg_table_name; end $$;
 do $$ declare t text; begin
-  foreach t in array array['deals', 'deal_people', 'documents', 'doc_passages', 'checklist_items', 'messages', 'comments'] loop
+  foreach t in array array['firms', 'deals', 'deal_people', 'documents', 'doc_passages', 'checklist_items', 'messages', 'comments'] loop
     execute format('create trigger %I_no_delete before delete on %I for each row execute function app.no_hard_delete()', t, t);
   end loop;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- DocuSign
+-- ---------------------------------------------------------------------------
+-- One DocuSign account per brokerage. Tokens are encrypted by the app and
+-- never readable by the web app's database role.
+create table docusign_connections (
+  firm_id uuid primary key references firms(id),
+  account_id text not null,
+  account_name text,
+  base_uri text not null,
+  access_token_enc text not null,
+  refresh_token_enc text not null,
+  expires_at timestamptz not null,
+  connected_by uuid references users(id),
+  connected_by_email text,
+  connected_at timestamptz not null default now(),
+  last_error text
+);
+
+-- One envelope per "Send for signature".
+create table signature_requests (
+  id uuid primary key default gen_random_uuid(),
+  deal_id uuid not null references deals(id),
+  document_id uuid not null references documents(id),
+  item_id uuid references checklist_items(id),
+  envelope_id text unique,
+  status text not null default 'draft' check (status in ('draft', 'sent', 'delivered', 'completed', 'declined', 'voided', 'failed')),
+  webhook_token_hash text not null,
+  signed_document_id uuid references documents(id),
+  created_by uuid not null references users(id),
+  created_at timestamptz not null default now(),
+  sent_at timestamptz,
+  completed_at timestamptz,
+  last_checked_at timestamptz,
+  last_error text
+);
+create index on signature_requests(deal_id);
+create trigger signature_requests_no_delete before delete on signature_requests for each row execute function app.no_hard_delete();
+
+create table signature_signers (
+  request_id uuid not null references signature_requests(id),
+  deal_person_id uuid not null references deal_people(id),
+  deal_id uuid not null references deals(id),
+  recipient_id text not null,
+  routing_order int not null default 1,
+  status text not null default 'pending' check (status in ('pending', 'signed', 'declined')),
+  signed_at timestamptz,
+  primary key (request_id, deal_person_id)
+);
 
 -- ---------------------------------------------------------------------------
 -- Background jobs and AI usage

@@ -11,15 +11,19 @@ export default function BrokerHome() {
   const [view, setView] = useState<View>("active");
   const [q, setQ] = useState("");
   const [creating, setCreating] = useState(false);
-  useEffect(() => { api<DealCard[]>("deals").then(setDeals); }, []);
-  if (!deals) return null;
+  const [me, setMe] = useState<{ id: string; firmRole: string } | null>(null);
+  const [scope, setScope] = useState<"all" | "mine">("all");
+  useEffect(() => { api("me").then(setMe); }, []);
+  useEffect(() => { api<DealCard[]>(`deals?scope=${scope}`).then(setDeals); }, [scope]);
+  if (!deals || !me) return null;
+  const isAdmin = me.firmRole !== "agent";
 
   const active = deals.filter((d) => d.status === "active");
   const attention = active.filter((d) => stuck(d).length);
   const archived = deals.filter((d) => d.status !== "active");
   let list = view === "archived" ? archived : view === "attention" ? attention : active;
   const term = q.trim().toLowerCase();
-  if (term) list = deals.filter((d) => [d.address, d.city, d.client_name, d.kind].some((x) => x?.toLowerCase().includes(term)));
+  if (term) list = deals.filter((d) => [d.address, d.city, d.client_name, d.kind, d.agent_name].some((x) => x?.toLowerCase().includes(term)));
   const calls = active.flatMap((d) => stuck(d).map((s) => ({ d, s })));
   const nav: [View, string, number][] = [["active", "Active deals", active.length], ["attention", "Needs attention", attention.length], ["archived", "Closed and archived", archived.length]];
 
@@ -33,8 +37,14 @@ export default function BrokerHome() {
       </nav>
       <main className="main">
         <form className="bsearch" onSubmit={(e) => e.preventDefault()}>
-          <input placeholder="Search deals, clients, addresses" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search deals" />
+          <input placeholder="Search deals, clients, agents, addresses" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search deals" />
         </form>
+        {isAdmin && (
+          <div className="role" role="group" aria-label="Whose deals" style={{ marginLeft: 0, display: "inline-flex", marginBottom: 6 }}>
+            <button aria-pressed={scope === "all"} onClick={() => setScope("all")}>Whole brokerage</button>
+            <button aria-pressed={scope === "mine"} onClick={() => setScope("mine")}>My deals</button>
+          </div>
+        )}
         {!term && view === "active" && calls.length > 0 && <>
           <div className="sec">Who to call today</div>
           <div className="panel" style={{ marginBottom: 6 }}>
@@ -54,6 +64,7 @@ export default function BrokerHome() {
                   <div>
                     <h3>{d.address}</h3>
                     <p>{d.client_name ?? "No client yet"} · {d.kind}</p>
+                    {isAdmin && d.broker_id !== me.id && <p className="small">Agent: {d.agent_name}</p>}
                     {d.status !== "active" ? <p>{d.status === "closed" ? "Closed" : "Archived"}</p> : d.next_step ? <p>Next: {d.next_step}</p> : null}
                     {s[0] && <span className="alert">{s[0]}</span>}
                   </div>
@@ -63,16 +74,17 @@ export default function BrokerHome() {
           </div>
         )}
       </main>
-      {creating && <NewDeal onClose={() => setCreating(false)} />}
+      {creating && <NewDeal isAdmin={isAdmin} meId={me.id} onClose={() => setCreating(false)} />}
     </div>
   );
 }
 
-function NewDeal({ onClose }: { onClose: () => void }) {
+function NewDeal({ onClose, isAdmin, meId }: { onClose: () => void; isAdmin: boolean; meId: string }) {
   const [templates, setTemplates] = useState<{ id: string; label: string; steps: number }[]>([]);
-  const [f, setF] = useState({ address: "", city: "", state: "", template: "listing" });
+  const [agents, setAgents] = useState<{ id: string; name: string; disabled_at: string | null }[]>([]);
+  const [f, setF] = useState({ address: "", city: "", state: "", template: "listing", brokerId: meId });
   const [error, setError] = useState("");
-  useEffect(() => { api("templates").then(setTemplates); }, []);
+  useEffect(() => { api("templates").then(setTemplates); if (isAdmin) api("team").then((t) => setAgents(t.members.filter((m: any) => !m.disabled_at))); }, [isAdmin]);
   return (
     <Dialog title="New deal" onClose={onClose}>
       {error && <div className="err">{error}</div>}
@@ -90,6 +102,10 @@ function NewDeal({ onClose }: { onClose: () => void }) {
           <select id="tp" value={f.template} onChange={(e) => setF({ ...f, template: e.target.value })}>
             {templates.map((t) => <option key={t.id} value={t.id}>{t.label}{t.steps ? ` (${t.steps} steps)` : ""}</option>)}
           </select></div>
+        {isAdmin && agents.length > 1 && <div className="fld"><label htmlFor="ag">Agent</label>
+          <select id="ag" value={f.brokerId} onChange={(e) => setF({ ...f, brokerId: e.target.value })}>
+            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}{a.id === meId ? " (you)" : ""}</option>)}
+          </select></div>}
         <div className="btns"><button className="btn p">Create deal</button><button type="button" className="btn" onClick={onClose}>Cancel</button></div>
       </form>
     </Dialog>

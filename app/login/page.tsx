@@ -35,6 +35,7 @@ function LoginInner() {
 
   return (
     <CenterBox title="Broker sign-in" sub={<>Clients: use the link in your email from your broker. You don’t need a password.</>}>
+      <p className="small" style={{ marginTop: -6 }}>New brokerage? <a href="/signup">Create an account</a>. Invited by your brokerage? Use the link in your invitation email.</p>
       {error && <div className="err">{error}</div>}
       <form onSubmit={(e) => {
         e.preventDefault();
@@ -53,8 +54,11 @@ function LoginInner() {
       </p>
       {pg?.enabled && pg.brokerEmail && (
         <div className="lock" style={{ marginTop: 16 }}>
-          <b>Test playground.</b> Sign in as the demo broker, or open a client’s link from the <a href="/dev/mailbox" target="_blank" rel="noopener">mailbox</a>.
-          <div style={{ marginTop: 8 }}><button className="btn p" onClick={() => signIn(pg.brokerEmail!, pg.password!)}>Sign in as {pg.brokerEmail}</button></div>
+          <b>Test playground.</b> Sign in as a demo broker, or open a client’s link from the <a href="/dev/mailbox" target="_blank" rel="noopener">mailbox</a>.
+          <div className="btns" style={{ marginTop: 8 }}>
+            <button className="btn p" onClick={() => signIn(pg.brokerEmail!, pg.password!)}>Dana (brokerage owner)</button>
+            {pg.agentEmail && <button className="btn" onClick={() => signIn(pg.agentEmail!, pg.password!)}>Marco (agent)</button>}
+          </div>
         </div>
       )}
     </CenterBox>

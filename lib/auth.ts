@@ -24,6 +24,7 @@ export const SESSION_COOKIE = "ds_session";
 export interface SessionUser {
   id: string; email: string; name: string; role: "broker" | "person";
   totpEnabled: boolean; sessionId: string; mfaPassed: boolean; kind: "broker" | "door";
+  firmId: string | null; firmRole: "owner" | "admin" | "agent" | null;
 }
 
 const normEmail = (e: string) => e.trim().toLowerCase();
@@ -55,25 +56,65 @@ async function newSession(userId: string, kind: "broker" | "door", mfaPassed: bo
   return token;
 }
 
-// --- Broker -------------------------------------------------------------------
-export async function brokerExists() {
-  return withAdmin(async (db) => !!(await db.query("select 1 from users where role = 'broker'")).rowCount);
-}
-
-/** First-run setup: creates the one broker account. Refused once a broker exists. */
-export async function createBroker(input: { email: string; name: string; password: string; firm?: string; phone?: string }) {
+// --- Brokerages and brokers -------------------------------------------------------
+/** Creates a brokerage and its owner account. The sign-up route checks the invite code first. */
+export async function createFirmWithOwner(input: { firmName: string; email: string; name: string; password: string; phone?: string }) {
   validatePassword(input.password);
   const email = normEmail(input.email ?? "");
   if (!validEmail(email)) throw badRequest("Enter a valid email address");
   if (!input.name?.trim()) throw badRequest("Enter your name");
+  if (!input.firmName?.trim()) throw badRequest("Enter your brokerage's name");
   return withAdmin(async (db) => {
-    if ((await db.query("select 1 from users where role = 'broker'")).rowCount) throw new HttpError(403, "This Doorstep already has a broker. Sign in instead.");
-    if ((await db.query("select 1 from users where email = $1", [email])).rowCount) throw badRequest("That email is already used by a client");
-    const r = await db.query(
-      "insert into users(email, name, firm, phone, role, password_hash) values ($1, $2, $3, $4, 'broker', $5) returning id",
-      [email, input.name.trim(), input.firm?.trim() || null, input.phone?.trim() || null, hashPassword(input.password)]);
-    return r.rows[0].id as string;
+    if ((await db.query("select 1 from users where email = $1", [email])).rowCount) throw badRequest("That email already has a Doorstep account");
+    const firm = (await db.query("insert into firms(name, phone) values ($1, $2) returning id", [input.firmName.trim(), input.phone?.trim() || null])).rows[0];
+    const u = (await db.query(
+      "insert into users(email, name, phone, role, firm_id, firm_role, password_hash) values ($1, $2, $3, 'broker', $4, 'owner', $5) returning id",
+      [email, input.name.trim(), input.phone?.trim() || null, firm.id, hashPassword(input.password)])).rows[0];
+    return { firmId: firm.id as string, userId: u.id as string };
   });
+}
+
+/** An invitation for an agent to join a brokerage. Returns the raw token for the email link. */
+export async function createBrokerInvite(firmId: string, invitedBy: string, email: string, firmRole: "admin" | "agent") {
+  email = normEmail(email);
+  if (!validEmail(email)) throw badRequest("Enter a valid email address");
+  const token = randomToken();
+  await withAdmin(async (db) => {
+    if ((await db.query("select 1 from users where email = $1", [email])).rowCount) throw badRequest("That email already has a Doorstep account");
+    await db.query("update broker_invites set revoked_at = now() where firm_id = $1 and email = $2 and accepted_at is null and revoked_at is null", [firmId, email]);
+    await db.query(
+      `insert into broker_invites(firm_id, email, firm_role, token_hash, invited_by, expires_at) values ($1, $2, $3, $4, $5, now() + interval '7 days')`,
+      [firmId, email, firmRole, sha256(token), invitedBy]);
+  });
+  return token;
+}
+
+export async function getBrokerInvite(token: string) {
+  return withAdmin(async (db) => {
+    const r = (await db.query(
+      `select i.email, i.firm_role, f.name as firm_name, u.name as invited_by_name
+       from broker_invites i join firms f on f.id = i.firm_id join users u on u.id = i.invited_by
+       where i.token_hash = $1 and i.accepted_at is null and i.revoked_at is null and i.expires_at > now() and f.status = 'active'`, [sha256(token)])).rows[0];
+    if (!r) throw new HttpError(404, "This invitation has expired or was already used. Ask for a new one.");
+    return r as { email: string; firm_role: string; firm_name: string; invited_by_name: string };
+  });
+}
+
+export async function acceptBrokerInvite(token: string, input: { name: string; password: string; phone?: string }, ip?: string | null, ua?: string | null) {
+  validatePassword(input.password);
+  if (!input.name?.trim()) throw badRequest("Enter your name");
+  const userId = await withAdmin(async (db) => {
+    const inv = (await db.query(
+      `select * from broker_invites where token_hash = $1 and accepted_at is null and revoked_at is null and expires_at > now() for update`, [sha256(token)])).rows[0];
+    if (!inv) throw new HttpError(404, "This invitation has expired or was already used. Ask for a new one.");
+    if ((await db.query("select 1 from users where email = $1", [inv.email])).rowCount) throw badRequest("That email already has a Doorstep account");
+    const u = (await db.query(
+      "insert into users(email, name, phone, role, firm_id, firm_role, password_hash) values ($1, $2, $3, 'broker', $4, $5, $6) returning id",
+      [inv.email, input.name.trim(), input.phone?.trim() || null, inv.firm_id, inv.firm_role, hashPassword(input.password)])).rows[0];
+    await db.query("update broker_invites set accepted_at = now() where id = $1", [inv.id]);
+    return u.id as string;
+  });
+  return newSession(userId, "broker", true, ip, ua);
 }
 
 export async function login(email: string, password: string, ip?: string | null, ua?: string | null) {
@@ -81,8 +122,10 @@ export async function login(email: string, password: string, ip?: string | null,
   const key = `${email}|${ip}`;
   checkRate(key);
   const user = await withAdmin(async (db) =>
-    (await db.query("select id, password_hash, totp_enabled, disabled_at, role from users where email = $1", [email])).rows[0]);
-  if (!user || user.role !== "broker" || user.disabled_at || !verifyPassword(password, user.password_hash)) {
+    (await db.query(
+      `select u.id, u.password_hash, u.totp_enabled, u.disabled_at, u.role, f.status as firm_status
+       from users u left join firms f on f.id = u.firm_id where u.email = $1`, [email])).rows[0]);
+  if (!user || user.role !== "broker" || user.disabled_at || user.firm_status !== "active" || !verifyPassword(password, user.password_hash)) {
     countRate(key);
     throw new HttpError(401, "Email or password is incorrect");
   }
@@ -108,9 +151,10 @@ export async function getSessionUser(token: string | undefined): Promise<Session
   if (!token) return null;
   return withAdmin(async (db) => {
     const row = (await db.query(
-      `select s.id as session_id, s.kind, s.mfa_passed, s.last_seen_at, u.id, u.email, u.name, u.role, u.totp_enabled
-       from sessions s join users u on u.id = s.user_id
+      `select s.id as session_id, s.kind, s.mfa_passed, s.last_seen_at, u.id, u.email, u.name, u.role, u.totp_enabled, u.firm_id, u.firm_role
+       from sessions s join users u on u.id = s.user_id left join firms f on f.id = u.firm_id
        where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now() and u.disabled_at is null
+         and (u.role <> 'broker' or f.status = 'active')
          and s.last_seen_at > now() - case when s.kind = 'broker' then make_interval(mins => $2) else make_interval(days => $3) end`,
       [sha256(token), env.sessionIdleMinutes, env.doorIdleDays])).rows[0];
     if (!row) return null;
@@ -118,7 +162,7 @@ export async function getSessionUser(token: string | undefined): Promise<Session
       await db.query("update sessions set last_seen_at = now() where id = $1", [row.session_id]);
     }
     return { id: row.id, email: row.email, name: row.name, role: row.role, totpEnabled: row.totp_enabled,
-      sessionId: row.session_id, mfaPassed: row.mfa_passed, kind: row.kind };
+      sessionId: row.session_id, mfaPassed: row.mfa_passed, kind: row.kind, firmId: row.firm_id, firmRole: row.firm_role };
   });
 }
 
@@ -242,12 +286,13 @@ async function activeLink(token: string) {
   if (typeof token !== "string" || token.length < 20 || token.length > 100) return null;
   return withAdmin(async (db) => (await db.query(
     `select l.id as link_id, dp.id as deal_person_id, dp.deal_id, dp.role, u.id as user_id, u.email, u.name,
-            d.address, b.name as broker_name, b.firm as broker_firm
+            d.address, b.name as broker_name, f.name as broker_firm
      from door_links l
      join deal_people dp on dp.id = l.deal_person_id and dp.removed_at is null
      join users u on u.id = dp.user_id and u.disabled_at is null
      join deals d on d.id = dp.deal_id and d.status <> 'archived'
      join users b on b.id = d.broker_id
+     join firms f on f.id = d.firm_id
      where l.token_hash = $1 and l.revoked_at is null`, [sha256(token)])).rows[0] ?? null);
 }
 

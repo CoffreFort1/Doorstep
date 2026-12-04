@@ -211,11 +211,11 @@ describe("Door sign-in (link + emailed code)", () => {
     await auth.doorInfo(lastDoorToken("teresa@client.test"));
   });
 
-  it("clients have no password sign-in, and there can only be one broker", async () => {
+  it("clients have no password sign-in", async () => {
     await expectStatus(auth.login("walter@client.test", "anything-at-all"), 401);
-    await expectStatus(auth.createBroker({ email: "second@broker.test", name: "Other", password: "broker-password-2" }), 403);
-    await expect(adminPool().query("insert into users(email, name, role) values ('b2@x.test', 'B2', 'broker')")).rejects.toThrow(/one_broker/);
+    await expectStatus(auth.createFirmWithOwner({ firmName: "Dup", email: "walter@client.test", name: "W", password: "some-password-1" }), 400);
   });
+
 });
 
 describe("Activity and what clients searched", () => {

@@ -8,14 +8,23 @@ const isProd = process.env.NODE_ENV === "production";
 
 export const env = {
   isProd,
-  get databaseUrl() { return req("DATABASE_URL"); },
+  // The web app's restricted connection. If DATABASE_URL isn't set, it's built from
+  // DATABASE_URL_ADMIN with the doorstep_app user and DB_APP_PASSWORD (Render setup).
+  get databaseUrl() {
+    if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
+    const u = new URL(req("DATABASE_URL_ADMIN"));
+    const suffix = u.username.includes(".") ? u.username.slice(u.username.indexOf(".")) : ""; // Supabase pooler: user.projectref
+    u.username = `doorstep_app${suffix}`;
+    u.password = encodeURIComponent(req("DB_APP_PASSWORD"));
+    return u.toString();
+  },
   get databaseUrlAdmin() { return req("DATABASE_URL_ADMIN"); },
   get appSecret() {
     const s = req("APP_SECRET");
     if (isProd && s.length < 64) throw new Error("APP_SECRET must be at least 32 random bytes (64 hex chars)");
     return s;
   },
-  get appUrl() { return process.env.APP_URL || "http://localhost:3000"; },
+  get appUrl() { return (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || "http://localhost:3000").replace(/\/$/, ""); },
   get storageDir() { return process.env.STORAGE_DIR || "./storage"; },
   get maxUploadBytes() { return Number(process.env.MAX_UPLOAD_MB || 100) * 1024 * 1024; },
   get anthropicKey() { return process.env.ANTHROPIC_API_KEY || ""; },
@@ -36,9 +45,16 @@ export const env = {
   get requireBrokerMfa() { return (process.env.REQUIRE_BROKER_MFA ?? (isProd ? "true" : "false")) === "true"; },
   // In production a file stays hidden unless a virus scanner actually ran.
   get requireVirusScan() { return (process.env.REQUIRE_VIRUS_SCAN ?? (isProd ? "true" : "false")) === "true"; },
-  // One-time key needed to create the broker account at /setup?key=... (required in production),
-  // so nobody else can claim a freshly deployed Doorstep.
-  get setupKey() { return process.env.SETUP_KEY || ""; },
+  // Invite code a new brokerage must enter to sign up (required in production until billing exists),
+  // so only brokerages you've given it to can create an account.
+  get signupCode() { return process.env.SIGNUP_CODE || ""; },
+  // DocuSign app credentials (one for all of Doorstep; each brokerage connects its own DocuSign account).
+  get docusignIntegrationKey() { return process.env.DOCUSIGN_INTEGRATION_KEY || ""; },
+  get docusignSecret() { return process.env.DOCUSIGN_SECRET_KEY || ""; },
+  // "demo" (developer sandbox, the default) or "production" (after DocuSign's go-live review)
+  get docusignEnv() { return process.env.DOCUSIGN_ENV === "production" ? "production" : "demo"; },
+  // Tests only: point the sign-in host at a local fake DocuSign.
+  get docusignAuthBase() { return process.env.DOCUSIGN_AUTH_BASE || ""; },
   get inlineJobs() { return process.env.INLINE_JOBS === "true"; },
   // Test playground only: shows sent emails (with their sign-in links) inside
   // the app and lists demo accounts. Switches itself off whenever real email

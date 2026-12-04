@@ -2,7 +2,7 @@
 // The client's single page ("front door"): who their broker is, where things
 // stand, the one next step, an Ask box, their to-do list, documents and messages.
 // Also used, read-only, for the broker's "Preview as client".
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, first, initials, telHref, statusOf, SECTION_LABEL, fmtD } from "@/lib/client";
 import { Ring, DocIcon, DocDialog, Dialog, AskBox, Thread, useToast, type Msg } from "./ui";
 
@@ -14,6 +14,7 @@ export interface DoorData {
   documents: { id: string; name: string; section: string; note: string | null; mime_type: string; scan_status: string; created_at: string; mine: boolean; viewed: boolean; comment_count: number }[];
   messages: Msg[];
   helpers: { id: string; relation: string | null; can_act: boolean; name: string; email: string }[];
+  signatures?: { id: string; document_id: string; item_id: string | null; status: string; document_name: string; my_status: string; waiting_on_others: number }[];
 }
 
 const ACCEPT = "image/*,application/pdf,.pdf,.docx,.xlsx,.csv,.txt,.heic";
@@ -31,10 +32,33 @@ export function ClientDoor({ data, meId, preview = false, onChanged }: { data: D
   const canAct = me.canAct && !preview && deal.status === "active";
   const items = data.items;
   const done = items.filter((i) => i.done).length;
+  const sigs = data.signatures ?? [];
+  const toSign = sigs.find((x) => ["sent", "delivered"].includes(x.status) && x.my_status === "pending" && x.waiting_on_others === 0);
+  const sigFor = (i: DoorData["items"][number]) => sigs.find((x) => ["sent", "delivered"].includes(x.status) && x.my_status === "pending" &&
+    (x.item_id === i.id || (i.kind === "sign" && i.doc_id === x.document_id)));
   const next = items.find((i) => !i.done && i.who === "client");
   const docById = (id: string | null) => data.documents.find((d) => d.id === id) ?? null;
   const err = (m: string) => toast(m);
   const guard = (fn: () => void) => () => { if (preview) toast("This is a preview of your client's page"); else fn(); };
+
+  async function startSigning(requestId: string) {
+    if (preview) { toast("This is a preview of your client's page"); return; }
+    setBusy(true);
+    try { const r = await api<{ url: string }>(`signatures/${requestId}/sign`, { method: "POST" }); window.location.href = r.url; }
+    catch (e) { toast((e as Error).message); setBusy(false); }
+  }
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const ev = new URLSearchParams(window.location.search).get("signed");
+    if (!ev) return;
+    const msg: Record<string, string> = {
+      signing_complete: `Thank you, it’s signed. ${first(broker.name)} has been told.`, decline: "You declined to sign. Your broker will be in touch.",
+      cancel: "No problem, you can sign later from this page.", session_timeout: "The signing page timed out. Press the button to try again.",
+      ttl_expired: "The signing link expired. Press the button to try again.", viewing_complete: "You’ve viewed the document.",
+    };
+    toast(msg[ev] ?? "Welcome back.");
+    window.history.replaceState(null, "", window.location.pathname);
+  }, [broker.name, toast]);
 
   function startUpload(itemId: string | null) { uploadFor.current = itemId; fileIn.current?.click(); }
   async function upload(files: FileList) {
@@ -53,6 +77,8 @@ export function ClientDoor({ data, meId, preview = false, onChanged }: { data: D
     catch (e) { toast((e as Error).message); }
   }
   function act(i: DoorData["items"][number]) {
+    const sg = sigFor(i);
+    if (sg && !i.done) { if (sg.waiting_on_others) toast("Someone else signs before you. We’ll email you when it’s your turn."); else startSigning(sg.id); return; }
     if (i.done || i.who !== "client") { const d = docById(i.doc_id); if (d) setDoc(d); return; }
     if (!canAct && !preview) { toast("You can view this deal, but changes are made by the client."); return; }
     if (preview) { toast("This is a preview of your client's page"); return; }
@@ -86,7 +112,12 @@ export function ClientDoor({ data, meId, preview = false, onChanged }: { data: D
           <Ring done={done} total={items.length} size={200} />
           <div className="next">
             {deal.status !== "active" ? <h2>All done. Thank you!</h2>
-              : next ? <>
+              : toSign ? <>
+                <small>Ready for your signature</small>
+                <h2>{toSign.document_name}</h2>
+                <button className="big" disabled={busy} onClick={() => startSigning(toSign.id)}>{busy ? "Opening…" : "Review and sign"}</button>
+                <p className="small" style={{ margin: "8px 0 0", color: "var(--mute)" }}>Signing opens a secure DocuSign page, then brings you back here.</p>
+              </> : next ? <>
                 <small>Your next step</small>
                 <h2>{next.label}</h2>
                 <button className="big" disabled={busy} onClick={() => act(next)}>{busy ? "Uploading…" : nextLabel(next)}</button>

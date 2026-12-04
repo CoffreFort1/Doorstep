@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { api, openDoc, fmtT, fmtD, statusOf, textBadge, BROKER_SECTION_LABEL, first } from "@/lib/client";
 import { Ring, DocIcon, Dialog, DocDialog, Thread, useToast } from "@/components/ui";
 import { stuck } from "@/lib/stuck";
@@ -13,8 +13,17 @@ interface Doc {
   viewed_by: { name: string; at: string }[];
 }
 interface Comment { id: string; document_id: string; page: number | null; text: string; created_at: string; resolved_at: string | null; author_name: string | null; document_name: string }
+interface SigReq {
+  id: string; document_id: string; status: string; created_at: string; sent_at: string | null; completed_at: string | null; last_error: string | null; document_name: string;
+  signers: { dealPersonId: string; name: string; status: string; order: number }[];
+}
+const SIG_LABEL: Record<string, [string, string]> = {
+  draft: ["wait", "Draft: place fields and send"], sent: ["wait", "Out for signature"], delivered: ["wait", "Out for signature"],
+  completed: ["ok", "Signed by everyone"], declined: ["warn", "Declined"], voided: ["", "Cancelled"], failed: ["warn", "Couldn’t be created"],
+};
 interface Data {
-  deal: { id: string; address: string; city: string | null; state: string | null; kind: string; status: string };
+  deal: { id: string; address: string; city: string | null; state: string | null; kind: string; status: string; broker_id: string };
+  agent: { id: string; name: string } | null; agents: { id: string; name: string; firm_role: string }[];
   people: Person[]; items: Item[]; documents: Doc[]; messages: any[]; comments: Comment[];
   searches: { q: string; hit: boolean; created_at: string; name: string }[];
   activity: { action: string; detail: any; created_at: string; name: string | null; role: string | null }[];
@@ -34,6 +43,9 @@ function describe(a: Data["activity"][number]) {
     "person.remove": `removed ${d.name}`, "person.resend_link": `sent ${d.name} a new link`, "person.copy_link": `copied ${d.name}'s link`,
     "person.permissions": `changed what ${d.name} can do`, "ask": `searched “${d.q}”${d.found ? "" : " (nothing found)"}`,
     "deal.closed": "closed the deal", "deal.archived": "archived the deal", "deal.active": "reopened the deal", "activity.export": "exported the activity log",
+    "deal.reassign": "reassigned the deal to another agent", "sign.draft": `started a signature request for ${d.document}`, "sign.sent": `sent ${d.document} for signature`,
+    "sign.completed": `${d.document} was signed by everyone`, "sign.declined": `${d.document} was declined`, "sign.voided": `${d.document}'s signature request was cancelled`,
+    "sign.view": `opened the signing page for ${d.document}`,
   };
   return `${who} ${map[a.action] ?? a.action}`;
 }
@@ -50,8 +62,26 @@ export default function BrokerDeal() {
   const fileIn = useRef<HTMLInputElement>(null);
   const target = useRef<{ section: string; replaces?: string }>({ section: "review" });
 
-  const load = useCallback(() => api<Data>(`deals/${id}`).then(setD, (e) => setError(e.message)), [id]);
-  useEffect(() => { load(); api<{ id: string }>("me").then((m) => setMeId(m.id)); }, [load]);
+  const [myRole, setMyRole] = useState("agent");
+  const [sigs, setSigs] = useState<SigReq[]>([]);
+  const [dsConnected, setDsConnected] = useState(false);
+  const [signDoc, setSignDoc] = useState<Doc | null>(null);
+  const sp = useSearchParams();
+  const load = useCallback(async () => {
+    await api<Data>(`deals/${id}`).then(setD, (e) => setError(e.message));
+    api<SigReq[]>(`deals/${id}/signatures`).then(setSigs).catch(() => {});
+  }, [id]);
+  useEffect(() => {
+    load();
+    api<{ id: string; firmRole: string }>("me").then((m) => { setMeId(m.id); setMyRole(m.firmRole); });
+    api<{ connected: boolean }>("docusign").then((x) => setDsConnected(x.connected)).catch(() => {});
+  }, [load]);
+  useEffect(() => {
+    const st = sp.get("signing");
+    if (st === "sent") toast("Sent. Your client can now sign from their Doorstep page.");
+    else if (st === "saved") toast("Saved as a draft. Finish placing fields and press Send when you’re ready.");
+    else if (st) toast(`DocuSign status: ${st}`);
+  }, [sp, toast]);
   if (error) return <main className="main"><div className="empty">{error} <a href="/broker">Back to deals</a></div></main>;
   if (!d) return null;
 
@@ -94,6 +124,11 @@ export default function BrokerDeal() {
           <div>
             <h1>{d.deal.address}</h1>
             <div className="who">{[d.deal.city, d.deal.state].filter(Boolean).join(", ")} · {d.deal.kind}{client ? ` · ${client.name}${client.phone ? `, ${client.phone}` : ""}` : ""}</div>
+            <div className="who small">Agent: {myRole !== "agent" && !locked ? (
+              <select aria-label="Agent" value={d.deal.broker_id} style={{ border: "1px solid var(--line)", borderRadius: 8, padding: "2px 6px", background: "var(--bg)" }}
+                onChange={(e) => call(() => api(`deals/${id}`, { method: "PATCH", body: { brokerId: e.target.value } }), "Deal reassigned")}>
+                {d.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>) : d.agent?.name}</div>
           </div>
         </div>
         <div className="btns">
@@ -123,6 +158,8 @@ export default function BrokerDeal() {
                     onDrop={(e) => { e.preventDefault(); setOver(null); if (!locked) upload(e.dataTransfer.files, s === "from_client" ? "records" : s); }}>
                     <div className="files">
                       {docs.map((x) => <FileCard key={x.id} doc={x} locked={locked} versions={d.documents.filter((v) => v.replaced_by && v.name === x.name).length}
+                        canSign={dsConnected && !locked && x.section !== "private" && x.scan_status === "clean" && /pdf|wordprocessingml|spreadsheetml/.test(x.mime_type) && !!client}
+                        onSign={() => setSignDoc(x)}
                         onOpen={() => setOpenDocId(x.id)} onReplace={() => pick(x.section, x.id)} onChanged={load} onError={err} />)}
                       {!docs.length && <button className="empty" style={{ padding: 14, textAlign: "left", background: "none" }} disabled={locked} onClick={() => pick(s)}>
                         {locked ? "Nothing here." : s === "private" ? "Drag files here that only you should see" : "Drag files here, or click to choose"}</button>}
@@ -132,6 +169,27 @@ export default function BrokerDeal() {
               );
             })}
           </div>
+
+          {(sigs.length > 0 || dsConnected) && (
+            <div className="panel">
+              <h2>Signatures (DocuSign)</h2>
+              {sigs.length === 0 && <p className="muted small">Use “Send for signature” on a document. Your client signs right on their Doorstep page.</p>}
+              {sigs.map((r) => {
+                const [cls, label] = SIG_LABEL[r.status] ?? ["", r.status];
+                return (
+                  <div key={r.id} style={{ padding: "8px 0", borderBottom: "1px solid var(--line)" }}>
+                    <div className="spread"><b>{r.document_name}</b><span className={`badge ${cls}`}>{label}</span></div>
+                    <div className="small muted">{r.signers.map((x) => `${x.name}: ${x.status === "signed" ? "signed" : x.status === "declined" ? "declined" : "waiting"}`).join(" · ")} · started {fmtT(r.created_at)}</div>
+                    {!locked && <div className="row" style={{ marginTop: 6 }}>
+                      {r.status === "draft" && <button className="mini" onClick={async () => { try { const x = await api<{ url: string }>(`signatures/${r.id}/sender`, { method: "POST" }); window.location.href = x.url; } catch (e) { toast((e as Error).message); } }}>Place fields and send</button>}
+                      {["sent", "delivered"].includes(r.status) && <button className="mini" onClick={() => call(() => api(`signatures/${r.id}/refresh`, { method: "POST" }), "Status checked")}>Check status</button>}
+                      {["draft", "sent", "delivered"].includes(r.status) && <button className="mini" onClick={() => confirm("Cancel this signature request? Anyone who hasn’t signed can no longer sign.") && call(() => api(`signatures/${r.id}/cancel`, { method: "POST" }), "Cancelled")}>Cancel</button>}
+                    </div>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           <div className="panel">
             <h2>Checklist</h2>
@@ -203,13 +261,14 @@ export default function BrokerDeal() {
         onChange={(e) => { if (e.target.files?.length) upload(e.target.files, target.current.section, target.current.replaces); e.target.value = ""; }} />
       {openDocId && (() => { const doc = d.documents.find((x) => x.id === openDocId); return doc ? <DocDialog doc={doc} onError={err} onClose={() => { setOpenDocId(null); load(); }} /> : null; })()}
       {adding && <AddPerson dealId={id} role={adding} onClose={() => setAdding(null)} onDone={(m) => { setAdding(null); toast(m); load(); }} />}
+      {signDoc && <SendForSignature doc={signDoc} people={d.people} items={d.items} onClose={() => setSignDoc(null)} onError={err} />}
       {toastNode}
     </main>
   );
 }
 
-function FileCard({ doc, locked, versions, onOpen, onReplace, onChanged, onError }: {
-  doc: Doc; locked: boolean; versions: number; onOpen: () => void; onReplace: () => void; onChanged: () => void; onError: (m: string) => void;
+function FileCard({ doc, locked, versions, canSign, onSign, onOpen, onReplace, onChanged, onError }: {
+  doc: Doc; locked: boolean; versions: number; canSign: boolean; onSign: () => void; onOpen: () => void; onReplace: () => void; onChanged: () => void; onError: (m: string) => void;
 }) {
   const [note, setNote] = useState(doc.note ?? "");
   const [cls, label] = textBadge(doc);
@@ -231,6 +290,7 @@ function FileCard({ doc, locked, versions, onOpen, onReplace, onChanged, onError
           {SECTIONS.map((s) => <option key={s} value={s}>{BROKER_SECTION_LABEL[s]}</option>)}
         </select>}
         <button className="mini" onClick={() => openDoc(doc.id, /pdf|image\/(png|jpeg)/.test(doc.mime_type)).catch((e) => onError(e.message))}>Open</button>
+        {canSign && <button className="mini" style={{ fontWeight: 700 }} onClick={onSign}>Send for signature</button>}
         {!locked && <button className="mini" onClick={onReplace}>Replace</button>}
         {!locked && <button className="mini" onClick={() => confirm(`Remove ${doc.name}?`) && api(`docs/${doc.id}`, { method: "DELETE" }).then(onChanged, (e) => onError(e.message))}>Remove</button>}
       </div>
@@ -314,6 +374,42 @@ function AddPerson({ dealId, role, onClose, onDone }: { dealId: string; role: "c
         <div className="fld"><label htmlFor="pm">Personal note in the email (optional)</label><textarea id="pm" rows={2} value={f.message} onChange={(e) => setF({ ...f, message: e.target.value })} /></div>
         <div className="btns"><button className="btn p">Send invitation</button><button type="button" className="btn" onClick={onClose}>Cancel</button></div>
       </form>
+    </Dialog>
+  );
+}
+
+function SendForSignature({ doc, people, items, onClose, onError }: {
+  doc: Doc; people: Person[]; items: Item[]; onClose: () => void; onError: (m: string) => void;
+}) {
+  const signable = people.filter((p) => p.role === "client" || p.can_act);
+  const [picked, setPicked] = useState<string[]>(signable.filter((p) => p.role === "client").map((p) => p.id));
+  const signItems = items.filter((i) => i.kind === "sign" && !i.done);
+  const [itemId, setItemId] = useState<string>(signItems.find((i) => i.doc_id === doc.id)?.id ?? signItems[0]?.id ?? "");
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={`Send “${doc.name}” for signature`} onClose={onClose}>
+      <p className="muted" style={{ fontSize: 16 }}>Next, DocuSign opens so you can drag signature and date fields onto the document, then press <b>Send</b>. Signers sign on their Doorstep page; DocuSign won’t email them separately.</p>
+      <div className="fld checklist-choices"><label>Who signs</label>
+        {signable.map((p) => (
+          <label key={p.id} style={{ fontWeight: 400, display: "flex", gap: 8, alignItems: "center" }}>
+            <input type="checkbox" checked={picked.includes(p.id)} onChange={(e) => setPicked(e.target.checked ? [...picked, p.id] : picked.filter((x) => x !== p.id))} />
+            {p.name} <span className="muted small">{p.role === "client" ? "client, signs first" : p.relation || "helper"}</span>
+          </label>
+        ))}
+        <span className="small muted">View-only helpers can’t sign. Change that under People.</span>
+      </div>
+      {signItems.length > 0 && <div className="fld"><label htmlFor="si">Tick off this step when everyone has signed</label>
+        <select id="si" value={itemId} onChange={(e) => setItemId(e.target.value)}>
+          <option value="">None</option>{signItems.map((i) => <option key={i.id} value={i.id}>{i.label}</option>)}
+        </select></div>}
+      <div className="btns">
+        <button className="btn p" disabled={busy || !picked.length} onClick={async () => {
+          setBusy(true);
+          try { const r = await api<{ url: string }>(`docs/${doc.id}/sign`, { body: { signerIds: picked, itemId: itemId || null } }); window.location.href = r.url; }
+          catch (e) { onError((e as Error).message); setBusy(false); }
+        }}>{busy ? "Opening DocuSign…" : "Continue in DocuSign"}</button>
+        <button className="btn" onClick={onClose}>Cancel</button>
+      </div>
     </Dialog>
   );
 }

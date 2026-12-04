@@ -3,18 +3,18 @@ import { useEffect, useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { api } from "@/lib/client";
 
-interface Me { id: string; email: string; name: string; firm: string | null; phone: string | null; totpEnabled: boolean; mfaRequired: boolean }
+interface Me { id: string; email: string; name: string; firm: string | null; firmRole: string; phone: string | null; totpEnabled: boolean; mfaRequired: boolean }
 
 function AccountInner() {
   const sp = useSearchParams();
   const [me, setMe] = useState<Me | null>(null);
-  const [profile, setProfile] = useState({ name: "", firm: "", phone: "" });
+  const [profile, setProfile] = useState({ name: "", phone: "" });
   const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
   const [code, setCode] = useState("");
   const [pw, setPw] = useState({ current: "", next: "" });
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
-  const load = () => api<Me>("me").then((m) => { setMe(m); setProfile({ name: m.name, firm: m.firm ?? "", phone: m.phone ?? "" }); });
+  const load = () => api<Me>("me").then((m) => { setMe(m); setProfile({ name: m.name, phone: m.phone ?? "" }); });
   useEffect(() => { load(); }, []);
   const run = async (fn: () => Promise<unknown>, ok: string) => { setError(""); setMsg(""); try { await fn(); setMsg(ok); await load(); } catch (e) { setError((e as Error).message); } };
   if (!me) return null;
@@ -29,10 +29,8 @@ function AccountInner() {
         <h2>What clients see</h2>
         <form onSubmit={(e) => { e.preventDefault(); run(() => api("me", { method: "PATCH", body: profile }), "Saved."); }}>
           <div className="fld"><label htmlFor="n">Your name</label><input id="n" required value={profile.name} onChange={(e) => setProfile({ ...profile, name: e.target.value })} /></div>
-          <div className="two">
-            <div className="fld"><label htmlFor="f">Firm</label><input id="f" value={profile.firm} onChange={(e) => setProfile({ ...profile, firm: e.target.value })} /></div>
-            <div className="fld"><label htmlFor="p">Phone (the “Call” button)</label><input id="p" type="tel" value={profile.phone} onChange={(e) => setProfile({ ...profile, phone: e.target.value })} /></div>
-          </div>
+          <div className="fld"><label htmlFor="p">Your phone (the “Call” button on your clients’ pages)</label><input id="p" type="tel" value={profile.phone} onChange={(e) => setProfile({ ...profile, phone: e.target.value })} /></div>
+          <p className="small muted">Brokerage: <b>{me.firm}</b>{["owner", "admin"].includes(me.firmRole) ? <> · <a href="/broker/team">change brokerage details</a></> : null}</p>
           <button className="btn p">Save</button>
         </form>
       </section>

@@ -6,19 +6,43 @@
 --   * View-only helpers can read and comment, but not upload, message or tick items.
 --   * Only the broker reads the activity log and the search log.
 
+-- Functions below refer to each other; check their bodies when they run, not when created.
+set local check_function_bodies = off;
+
 create or replace function app.uid() returns uuid language sql stable as $$
   select nullif(current_setting('app.user_id', true), '')::uuid
 $$;
 
 create or replace function app.is_broker() returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select exists (select 1 from users where id = app.uid() and role = 'broker' and disabled_at is null)
+  select app.my_firm() is not null
 $$;
 
+-- The current broker's brokerage and role there (null for clients and helpers).
+create or replace function app.my_firm() returns uuid
+language sql stable security definer set search_path = public, pg_temp as $$
+  select u.firm_id from users u join firms f on f.id = u.firm_id
+  where u.id = app.uid() and u.role = 'broker' and u.disabled_at is null and f.status = 'active'
+$$;
+
+create or replace function app.is_firm_admin() returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists (select 1 from users u join firms f on f.id = u.firm_id
+    where u.id = app.uid() and u.role = 'broker' and u.disabled_at is null and f.status = 'active'
+      and u.firm_role in ('owner', 'admin'))
+$$;
+
+create or replace function app.same_firm(p_user uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select exists (select 1 from users u where u.id = p_user and u.role = 'broker' and u.disabled_at is null and u.firm_id = app.my_firm())
+$$;
+
+-- Broker side of a deal: the agent handling it, or an owner/admin of that brokerage.
 create or replace function app.is_broker_of(p_deal uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select exists (select 1 from deals d join users u on u.id = d.broker_id
-    where d.id = p_deal and d.broker_id = app.uid() and u.disabled_at is null)
+  select exists (select 1 from deals d
+    where d.id = p_deal and d.firm_id = app.my_firm()
+      and (d.broker_id = app.uid() or app.is_firm_admin()))
 $$;
 
 -- 'client' | 'helper' | null, for the current user in this deal
@@ -54,10 +78,16 @@ $$;
 
 create or replace function app.shares_deal_with(p_user uuid) returns boolean
 language sql stable security definer set search_path = public, pg_temp as $$
-  select exists (
+  select app.same_firm(p_user) or exists (
     select 1 from deals d
-    where (d.broker_id = app.uid() or exists (select 1 from deal_people a where a.deal_id = d.id and a.user_id = app.uid() and a.removed_at is null))
+    where (app.is_broker_of(d.id) or exists (select 1 from deal_people a where a.deal_id = d.id and a.user_id = app.uid() and a.removed_at is null))
       and (d.broker_id = p_user or exists (select 1 from deal_people b where b.deal_id = d.id and b.user_id = p_user and b.removed_at is null)))
+$$;
+
+-- Clients see the name of the brokerage handling their deal.
+create or replace function app.firm_visible(p_firm uuid) returns boolean
+language sql stable security definer set search_path = public, pg_temp as $$
+  select p_firm = app.my_firm() or exists (select 1 from deals d where d.firm_id = p_firm and app.person_role(d.id) is not null)
 $$;
 
 -- A client (or acting helper) ticks off their own to-do item.
@@ -115,7 +145,8 @@ create or replace function app.check_deal() returns trigger
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare parent uuid;
 begin
-  if tg_table_name in ('doc_passages', 'comments', 'doc_views') then select deal_id into parent from documents where id = new.document_id;
+  if tg_table_name in ('doc_passages', 'comments', 'doc_views', 'signature_requests') then select deal_id into parent from documents where id = new.document_id;
+  elsif tg_table_name = 'signature_signers' then select deal_id into parent from deal_people where id = new.deal_person_id;
   elsif tg_table_name = 'checklist_items' then
     if new.doc_id is null then return new; end if;
     select deal_id into parent from documents where id = new.doc_id;
@@ -124,7 +155,7 @@ begin
   return new;
 end $$;
 do $$ declare t text; begin
-  foreach t in array array['doc_passages', 'comments', 'doc_views', 'checklist_items'] loop
+  foreach t in array array['doc_passages', 'comments', 'doc_views', 'checklist_items', 'signature_requests', 'signature_signers'] loop
     execute format('create trigger %I_same_deal before insert or update on %I for each row execute function app.check_deal()', t, t);
   end loop;
 end $$;
@@ -141,6 +172,10 @@ end $$;
 create trigger documents_after_insert after insert on documents for each row execute function app.after_doc_insert();
 
 -- ---------------------------------------------------------------------------
+alter table firms enable row level security;
+alter table broker_invites enable row level security;
+alter table signature_requests enable row level security;
+alter table signature_signers enable row level security;
 alter table users enable row level security;
 alter table deals enable row level security;
 alter table deal_people enable row level security;
@@ -157,9 +192,27 @@ alter table ai_usage enable row level security;
 create policy users_select on users for select using (id = app.uid() or app.shares_deal_with(id));
 create policy users_update_self on users for update using (id = app.uid()) with check (id = app.uid());
 
-create policy deals_select on deals for select using (broker_id = app.uid() or app.person_role(id) is not null);
-create policy deals_insert on deals for insert with check (broker_id = app.uid() and app.is_broker());
-create policy deals_update on deals for update using (broker_id = app.uid()) with check (broker_id = app.uid());
+create policy firms_select on firms for select using (app.firm_visible(id));
+create policy firms_update on firms for update using (id = app.my_firm() and app.is_firm_admin()) with check (id = app.my_firm() and app.is_firm_admin());
+
+create policy invites_select on broker_invites for select using (firm_id = app.my_firm() and app.is_firm_admin());
+create policy invites_insert on broker_invites for insert with check (firm_id = app.my_firm() and app.is_firm_admin() and invited_by = app.uid());
+create policy invites_update on broker_invites for update using (firm_id = app.my_firm() and app.is_firm_admin()) with check (firm_id = app.my_firm());
+
+-- Written over the row's own columns so the checks also hold while inserting.
+create policy deals_select on deals for select using (
+  (firm_id = app.my_firm() and (broker_id = app.uid() or app.is_firm_admin())) or app.person_role(id) is not null);
+create policy deals_insert on deals for insert with check (
+  firm_id = app.my_firm() and app.same_firm(broker_id) and (broker_id = app.uid() or app.is_firm_admin()));
+-- Only owners/admins can hand a deal to another agent.
+create policy deals_update on deals for update
+  using (firm_id = app.my_firm() and (broker_id = app.uid() or app.is_firm_admin()))
+  with check (firm_id = app.my_firm() and app.same_firm(broker_id) and (broker_id = app.uid() or app.is_firm_admin()));
+
+create policy sigreq_select on signature_requests for select using (app.in_deal(deal_id));
+create policy sigreq_insert on signature_requests for insert with check (app.is_broker_of(deal_id) and created_by = app.uid() and status = 'draft');
+create policy sigsign_select on signature_signers for select using (app.in_deal(deal_id));
+create policy sigsign_insert on signature_signers for insert with check (app.is_broker_of(deal_id));
 
 create policy people_select on deal_people for select using (app.in_deal(deal_id));
 create policy people_update on deal_people for update
@@ -206,9 +259,17 @@ revoke execute on all functions in schema app from public;
 alter default privileges in schema app revoke execute on functions from public;
 grant usage on schema public, app to doorstep_app;
 grant execute on all functions in schema app to doorstep_app;
-grant select (id, email, name, phone, firm, role, totp_enabled, created_at) on users to doorstep_app;
-grant update (name, phone, firm) on users to doorstep_app;
-grant select, insert, update (address, city, state, kind, status, closed_at) on deals to doorstep_app;
+grant select (id, name, phone, status, created_at) on firms to doorstep_app;
+grant update (name, phone) on firms to doorstep_app;
+grant select (id, firm_id, email, firm_role, invited_by, expires_at, accepted_at, revoked_at, created_at) on broker_invites to doorstep_app;
+grant insert on broker_invites to doorstep_app;
+grant update (revoked_at) on broker_invites to doorstep_app;
+grant select (id, email, name, phone, role, firm_id, firm_role, totp_enabled, disabled_at, created_at) on users to doorstep_app;
+grant update (name, phone) on users to doorstep_app;
+grant select, insert, update (address, city, state, kind, status, closed_at, broker_id) on deals to doorstep_app;
+grant select (id, deal_id, document_id, item_id, envelope_id, status, signed_document_id, created_by, created_at, sent_at, completed_at, last_error) on signature_requests to doorstep_app;
+grant insert on signature_requests to doorstep_app;
+grant select, insert on signature_signers to doorstep_app;
 grant select, update (removed_at, can_act, relation) on deal_people to doorstep_app;
 grant select, insert, update (name, section, note, deleted_at) on documents to doorstep_app;
 grant select on doc_views to doorstep_app;

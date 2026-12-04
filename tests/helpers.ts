@@ -1,7 +1,7 @@
 import pg from "pg";
 import { migrate } from "../scripts/migrate";
 import { closePools, adminPool } from "../lib/db";
-import { createBroker } from "../lib/auth";
+import { createFirmWithOwner, createBrokerInvite, acceptBrokerInvite, getSessionUser } from "../lib/auth";
 import * as deals from "../lib/services/deals";
 import * as people from "../lib/services/people";
 import * as docs from "../lib/services/documents";
@@ -41,13 +41,23 @@ export function lastCode(email: string) {
 
 export const SECRET_TEXT = "Zebra note: our commission split with the co-broker is 70/30 and the seller's floor is $590,000.";
 
+/** Adds an agent to a brokerage through the real invitation flow. */
+export async function addAgent(firmId: string, invitedBy: string, email: string, name: string, role: "admin" | "agent" = "agent") {
+  const token = await createBrokerInvite(firmId, invitedBy, email, role);
+  const session = await acceptBrokerInvite(token, { name, password: "agent-password-1" });
+  return ctx((await getSessionUser(session))!.id);
+}
+
 /**
- * One broker (Dana) with two deals:
- *  418 Prairie Ave: client Walter, helper Karen (can act), attorney Alan (view only)
- *  Harlan Farm:     client Teresa
+ * Brokerage "Ruiz Land & Commercial": owner Dana, agent Marco.
+ *  418 Prairie Ave (Dana): client Walter, helper Karen (can act), attorney Alan (view only)
+ *  Harlan Farm (Dana):     client Teresa
+ *  12 Elm St (Marco):      client Erin
+ * Brokerage "Otherside Realty": owner Olivia, with her own deal.
  */
 export async function scenario() {
-  const brokerId = await createBroker({ email: "dana@ruiz.test", name: "Dana Ruiz", password: "broker-password-1", firm: "Ruiz Land & Commercial", phone: "(555) 201-4478" });
+  const firm = await createFirmWithOwner({ firmName: "Ruiz Land & Commercial", email: "dana@ruiz.test", name: "Dana Ruiz", password: "broker-password-1", phone: "(555) 201-4478" });
+  const brokerId = firm.userId;
   const b = ctx(brokerId);
   const d1 = (await deals.createDeal(b, { address: "418 Prairie Ave", city: "Sterling", state: "CO", template: "listing" })).id;
   const d2 = (await deals.createDeal(b, { address: "Harlan Farm, 160 acres", city: "Logan County", state: "CO", template: "x1031" })).id;
@@ -61,11 +71,20 @@ export async function scenario() {
   const priv = await docs.uploadDocument(b, d1, { fileName: "notes.pdf", title: "Pricing notes (private)", section: "private", data: makePdf([SECRET_TEXT]) });
   const farm = await docs.uploadDocument(b, d2, { fileName: "contract.pdf", title: "Purchase contract", section: "review",
     data: makePdf(["Purchase contract for Harlan Farm. Price $1,120,000. Water rights: 120 shares."]) });
+  const marco = await addAgent(firm.firmId, brokerId, "marco@ruiz.test", "Marco Diaz");
+  const d3 = (await deals.createDeal(marco, { address: "12 Elm St", city: "Sterling", state: "CO", template: "sale" })).id;
+  await people.addPerson(marco, d3, { email: "erin@client.test", name: "Erin Novak", role: "client" });
+  const marcoDoc = await docs.uploadDocument(marco, d3, { fileName: "offer.pdf", title: "Offer letter", section: "review", data: makePdf(["Offer for 12 Elm St: $415,000."]) });
+
+  const other = await createFirmWithOwner({ firmName: "Otherside Realty", email: "olivia@otherside.test", name: "Olivia Park", password: "broker-password-3" });
+  const olivia = ctx(other.userId);
+  const d4 = (await deals.createDeal(olivia, { address: "9 Pine Rd", template: "listing" })).id;
   await drainJobs();
 
   const id = async (e: string) => ctx(await userIdByEmail(e));
   return {
-    d1, d2, broker: b,
+    d1, d2, d3, d4, broker: b, marco, olivia, firmId: firm.firmId, otherFirmId: other.firmId, marcoDoc: marcoDoc.id,
+    erin: await id("erin@client.test"),
     walter: await id("walter@client.test"), karen: await id("karen@client.test"), alan: await id("alan@law.test"), teresa: await id("teresa@client.test"),
     docs: { listing: listing.id, priv: priv.id, farm: farm.id },
   };

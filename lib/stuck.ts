@@ -3,6 +3,7 @@ export interface DealCard {
   id: string; address: string; city: string | null; state: string | null; kind: string; status: string; created_at: string;
   client_name: string | null; client_last_seen: string | null; total: number; done: number; next_step: string | null;
   unread: number; open_comments: number; new_uploads: number;
+  broker_id?: string; agent_name?: string | null;
 }
 
 export function stuck(d: DealCard): string[] {
