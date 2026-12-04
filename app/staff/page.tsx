@@ -21,7 +21,7 @@ export default function StaffHome() {
         {data.billingEnabled ? (data.simulated ? "Billing is on (simulated Stripe, test playground)." : "Billing is on (Stripe).") : "Billing is off: every brokerage uses Doorstep for free and sign-up needs the invite code."}
       </p>
       <div className="row" style={{ flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
-        <input placeholder="Search brokerage, owner name or email" value={q} onChange={(e) => setQ(e.target.value)} style={{ maxWidth: 360 }} aria-label="Search" />
+        <input placeholder="Search brokerage, owner name or email" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 320, maxWidth: "100%" }} aria-label="Search" />
         <div className="role" role="group" aria-label="Filter by status" style={{ marginLeft: 0, flexWrap: "wrap" }}>
           <button aria-pressed={state === ""} onClick={() => setState("")}>All ({all})</button>
           {Object.entries(STATE).filter(([k]) => data.totals[k]).map(([k, [, label]]) =>

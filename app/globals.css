@@ -185,3 +185,4 @@ a.cfile{display:flex}
 .tbl td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
 .tbl tr:hover td{background:var(--soft)}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;font-size:16px}.kv dt{color:var(--mute)}
+.two>.panel+.panel{margin-top:0}
