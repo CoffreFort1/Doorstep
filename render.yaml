@@ -12,8 +12,12 @@ envVarGroups:
         generateValue: true
       - key: DB_APP_PASSWORD       # password of the restricted database user the app connects as
         generateValue: true
-      - key: SIGNUP_CODE           # invite code new brokerages enter at /signup (see it in the Render dashboard)
+      - key: SIGNUP_CODE           # invite code new brokerages enter at /signup while billing is off (see it in the Render dashboard)
         generateValue: true
+      - key: BILLING_TRIAL_DAYS
+        value: "14"
+      - key: BILLING_GRACE_DAYS    # days after a failed payment before a brokerage becomes read-only
+        value: "7"
       - key: STORAGE_DRIVER
         value: s3
       - key: S3_FORCE_PATH_STYLE
@@ -62,6 +66,14 @@ services:
         sync: false
       - key: ANTHROPIC_API_KEY     # optional: plain-English answers in "Ask about your deal"
         sync: false
+      - key: STAFF_EMAILS          # your email (comma-separated for more): who can use the staff console at /staff
+        sync: false
+      - key: STRIPE_SECRET_KEY     # optional until you're ready to charge (docs/render-setup.md, Step 7)
+        sync: false
+      - key: STRIPE_PRICE_PER_AGENT
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
 
   - type: worker
     name: doorstep-worker
@@ -98,3 +110,9 @@ services:
         fromService: { type: web, name: doorstep-web, envVarKey: DOCUSIGN_SECRET_KEY }
       - key: ANTHROPIC_API_KEY
         fromService: { type: web, name: doorstep-web, envVarKey: ANTHROPIC_API_KEY }
+      - key: STRIPE_SECRET_KEY
+        fromService: { type: web, name: doorstep-web, envVarKey: STRIPE_SECRET_KEY }
+      - key: STRIPE_PRICE_PER_AGENT
+        fromService: { type: web, name: doorstep-web, envVarKey: STRIPE_PRICE_PER_AGENT }
+      - key: STRIPE_WEBHOOK_SECRET
+        fromService: { type: web, name: doorstep-web, envVarKey: STRIPE_WEBHOOK_SECRET }

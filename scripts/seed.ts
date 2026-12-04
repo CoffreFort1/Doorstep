@@ -1,6 +1,7 @@
 // Demo data for the test playground (never for real use).
 //   npm run db:seed
 // Owner: dana@demo.test, agent: marco@demo.test (password demo-password-1). Client links are in the playground mailbox.
+// Staff console: staff@demo.test (same password). Billing is simulated: Dana's brokerage starts on a free trial.
 import "./load-env";
 import { withAdmin, closePools } from "../lib/db";
 import { createFirmWithOwner, createBrokerInvite, acceptBrokerInvite, getSessionUser } from "../lib/auth";
@@ -14,6 +15,11 @@ import { makePdf } from "../tests/fixtures";
 
 if (process.env.NODE_ENV === "production" && process.env.PLAYGROUND !== "true") {
   console.error("Refusing to load demo data outside the test playground."); process.exit(1);
+}
+// Playground staff account (also added to codespaces that already have the demo deals).
+if (process.env.PLAYGROUND === "true") {
+  const { createStaffUserDirect } = await import("../lib/staff-auth");
+  await createStaffUserDirect("staff@demo.test", "Sam Staff (demo)", "demo-password-1");
 }
 const exists = await withAdmin(async (db) => (await db.query("select 1 from users where email = 'dana@demo.test'")).rowCount);
 if (exists) { console.log("Demo data is already loaded."); await closePools(); process.exit(0); }
@@ -87,10 +93,18 @@ if (process.env.PLAYGROUND === "true") {
     [firm.firmId, internalBase().replace(/\/restapi.*$/, ""), encryptString(FAKE_TOKEN), firm.userId]));
 }
 
+// --- Playground: Dana's brokerage is on a simulated free trial (10 days left), 2 seats ---------
+if (process.env.PLAYGROUND === "true" && process.env.BILLING !== "off") {
+  const { createSimSubscription } = await import("../lib/dev/fake-stripe");
+  const { applySubscription } = await import("../lib/billing");
+  await applySubscription(firm.firmId, createSimSubscription({ firmId: firm.firmId, email: "dana@demo.test", name: "Ruiz Land & Commercial", seats: 2, trialDays: 10 }) as never);
+}
+
 await closePools();
 console.log(`
 Demo data loaded.
   Brokerage owner: dana@demo.test / demo-password-1   (sees every deal in the brokerage)
   Agent:           marco@demo.test / demo-password-1  (sees only his own deal)
   Clients (Walter, Karen, Teresa, Erin) open their pages from the links in the playground mailbox.
+  Staff console:   /staff with staff@demo.test / demo-password-1
 `);

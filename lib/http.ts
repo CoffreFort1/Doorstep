@@ -24,6 +24,12 @@ export function sessionCookie(res: NextResponse, token: string | null, kind: "br
   return res;
 }
 
+/** Staff console cookie: separate from brokers', never sent on cross-site requests. */
+export function staffCookie(res: NextResponse, token: string | null) {
+  res.cookies.set("ds_staff", token ?? "", { httpOnly: true, secure: env.isProd, sameSite: "strict", path: "/", maxAge: token ? 8 * 3600 : 0 });
+  return res;
+}
+
 /** Blocks cross-site form posts: state-changing requests must come from our own origin. */
 export function checkOrigin(req: NextRequest) {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return;
@@ -32,6 +38,9 @@ export function checkOrigin(req: NextRequest) {
   if (!origin) return; // non-browser clients; cookies are SameSite=Lax regardless
   try {
     const o = new URL(origin).host;
+    // Test playground only: GitHub Codespaces port forwarding rewrites Origin to
+    // localhost, which would otherwise block every sign-in. Never applies on a real server.
+    if (env.playground && /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)) return;
     // Behind a proxy (Fly, Codespaces) the Host header may be internal; APP_URL is the public address.
     if (o !== host && o !== new URL(env.appUrl).host) throw new HttpError(403, "Cross-site request blocked");
   } catch (e) {

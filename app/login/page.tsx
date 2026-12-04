@@ -59,6 +59,7 @@ function LoginInner() {
             <button className="btn p" onClick={() => signIn(pg.brokerEmail!, pg.password!)}>Dana (brokerage owner)</button>
             {pg.agentEmail && <button className="btn" onClick={() => signIn(pg.agentEmail!, pg.password!)}>Marco (agent)</button>}
           </div>
+          {pg.staffEmail && <p className="small" style={{ marginTop: 8 }}>Doorstep staff: <a href="/staff/login">staff console</a> ({pg.staffEmail}, password {pg.password}).</p>}
         </div>
       )}
     </CenterBox>

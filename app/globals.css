@@ -176,3 +176,13 @@ a{color:var(--plum)}
 a.btn,a.card,a.cfile{text-decoration:none;color:inherit;display:inline-flex;align-items:center}
 a.card{display:grid}
 a.cfile{display:flex}
+/* Billing banner and staff console tables */
+.bill{background:var(--soft);font-size:15px;padding:9px 16px;text-align:center;border-bottom:1px solid var(--line)}
+.bill.wait{background:var(--waitbg);color:var(--wait)}.bill.warn{background:color-mix(in srgb,var(--warn) 14%,transparent);color:var(--warn)}
+.bill a{color:inherit;font-weight:700}
+.tbl{width:100%;border-collapse:collapse;font-size:15px}
+.tbl th{text-align:left;font-size:13px;color:var(--mute);font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+.tbl td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
+.tbl tr:hover td{background:var(--soft)}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;font-size:16px}.kv dt{color:var(--mute)}
+.two>.panel+.panel{margin-top:0}
