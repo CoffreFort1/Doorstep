@@ -117,9 +117,9 @@ pub("POST", "auth/magic-link", async ({ body }) => { await auth.requestMagicLink
 pub("GET", "auth/magic/:token", async ({ req, p }) => {
   try {
     const { token, mfaRequired } = await auth.consumeMagicLink(p.token, clientIp(req), ua(req));
-    return sessionCookie(NextResponse.redirect(new URL(mfaRequired ? "/login?step=mfa" : "/broker", req.url)), token, "broker");
+    return sessionCookie(NextResponse.redirect(new URL(mfaRequired ? "/login?step=mfa" : "/broker", env.appUrl)), token, "broker");
   } catch {
-    return NextResponse.redirect(new URL("/login?error=link", req.url));
+    return NextResponse.redirect(new URL("/login?error=link", env.appUrl));
   }
 });
 pub("POST", "auth/reset-request", async ({ body }) => { await auth.requestPasswordReset((await body()).email ?? ""); return { ok: true }; });
@@ -146,35 +146,35 @@ async function userOrLogin(req: NextRequest) {
 }
 pub("GET", "docusign/callback", async ({ req }) => {
   const u = await userOrLogin(req);
-  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/team", req.url));
+  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/team", env.appUrl));
   const sp = req.nextUrl.searchParams;
   try {
     if (sp.get("error")) throw new Error(sp.get("error_description") || sp.get("error") || "cancelled");
     await signing.connectCallback({ userId: u.id, ip: clientIp(req) }, sp.get("code") ?? "", sp.get("state") ?? "");
-    return NextResponse.redirect(new URL("/broker/team?docusign=connected", req.url));
+    return NextResponse.redirect(new URL("/broker/team?docusign=connected", env.appUrl));
   } catch (e) {
-    return NextResponse.redirect(new URL(`/broker/team?docusign=error&message=${encodeURIComponent((e as Error).message).slice(0, 300)}`, req.url));
+    return NextResponse.redirect(new URL(`/broker/team?docusign=error&message=${encodeURIComponent((e as Error).message).slice(0, 300)}`, env.appUrl));
   }
 });
 pub("GET", "docusign/sent/:id", async ({ req, p }) => {
   const u = await userOrLogin(req);
-  if (!u) return NextResponse.redirect(new URL("/login", req.url));
+  if (!u) return NextResponse.redirect(new URL("/login", env.appUrl));
   const event = req.nextUrl.searchParams.get("event") ?? "";
   const dealId = await withUser(u.id, async (db) => (await db.query("select deal_id from signature_requests where id = $1", [p.id])).rows[0]?.deal_id);
-  if (!dealId) return NextResponse.redirect(new URL("/broker", req.url));
+  if (!dealId) return NextResponse.redirect(new URL("/broker", env.appUrl));
   const status = await signing.refreshRequest(p.id).catch(() => "unknown");
-  return NextResponse.redirect(new URL(`/broker/deals/${dealId}?signing=${status === "sent" || status === "delivered" ? "sent" : event === "save" || status === "draft" ? "saved" : status}`, req.url));
+  return NextResponse.redirect(new URL(`/broker/deals/${dealId}?signing=${status === "sent" || status === "delivered" ? "sent" : event === "save" || status === "draft" ? "saved" : status}`, env.appUrl));
 });
 pub("GET", "docusign/signed/:id", async ({ req, p }) => {
   const u = await userOrLogin(req);
-  if (!u) return NextResponse.redirect(new URL("/signed-out", req.url));
+  if (!u) return NextResponse.redirect(new URL("/signed-out", env.appUrl));
   const event = (req.nextUrl.searchParams.get("event") ?? "").replace(/[^a-z_]/g, "");
   const dealId = await withUser(u.id, async (db) => (await db.query("select deal_id from signature_requests where id = $1", [p.id])).rows[0]?.deal_id);
-  if (!dealId) return NextResponse.redirect(new URL("/my", req.url));
+  if (!dealId) return NextResponse.redirect(new URL("/my", env.appUrl));
   await signing.refreshRequest(p.id).catch(() => {});
   const { runInlineJobs } = await import("@/lib/services/jobs");
   await runInlineJobs();
-  return NextResponse.redirect(new URL(`/my/${dealId}?signed=${event || "back"}`, req.url));
+  return NextResponse.redirect(new URL(`/my/${dealId}?signed=${event || "back"}`, env.appUrl));
 });
 pub("POST", "docusign/webhook/:id/:token", async ({ p }) => { await signing.webhook(p.id, p.token); return { ok: true }; });
 
@@ -182,19 +182,19 @@ pub("POST", "docusign/webhook/:id/:token", async ({ p }) => { await signing.webh
 // Back from Stripe Checkout / the customer portal: confirm with Stripe, then show the billing page.
 pub("GET", "billing/return", async ({ req }) => {
   const u = await userOrLogin(req);
-  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/billing", req.url));
+  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/billing", env.appUrl));
   try {
     const r = await billing.completeCheckout(u, req.nextUrl.searchParams.get("session_id") ?? "");
-    return NextResponse.redirect(new URL(`/broker/billing?checkout=${r.completed ? "done" : "pending"}`, req.url));
+    return NextResponse.redirect(new URL(`/broker/billing?checkout=${r.completed ? "done" : "pending"}`, env.appUrl));
   } catch (e) {
-    return NextResponse.redirect(new URL(`/broker/billing?checkout=error&message=${encodeURIComponent((e as Error).message).slice(0, 300)}`, req.url));
+    return NextResponse.redirect(new URL(`/broker/billing?checkout=error&message=${encodeURIComponent((e as Error).message).slice(0, 300)}`, env.appUrl));
   }
 });
 pub("GET", "billing/portal-return", async ({ req }) => {
   const u = await userOrLogin(req);
-  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/billing", req.url));
+  if (!u) return NextResponse.redirect(new URL("/login?next=/broker/billing", env.appUrl));
   if (u.firmId) { await billing.refreshFirm(u.firmId).catch(() => {}); await billing.syncSeats(u.firmId); }
-  return NextResponse.redirect(new URL("/broker/billing", req.url));
+  return NextResponse.redirect(new URL("/broker/billing", env.appUrl));
 });
 // Stripe's servers call this; the signature is checked and the subscription re-read from Stripe.
 pub("POST", "billing/webhook", async ({ req }) => billing.handleWebhook(await req.text(), req.headers.get("stripe-signature")));
